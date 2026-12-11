@@ -238,6 +238,7 @@
 #define COMPLEX_HVS_TOKEN "--complex-hvs"
 #define ENABLE_QMPSNR_TOKEN "--enable-qmpsnr"
 #define NOISE_ADAPTIVE_FILTERING_TOKEN "--noise-adaptive-filtering"
+#define PSY_BIAS_DYNAMIC_MG_TOKEN "--psy-bias-dynamic-mg"
 #define CDEF_SCALING_TOKEN "--cdef-scaling"
 #define AUTO_TILING_TOKEN "--auto-tiling"
 #define ZONES_TOKEN "--zones"
@@ -1201,6 +1202,9 @@ ConfigDescription config_entry_psychovisual[] = {
     {NOISE_ADAPTIVE_FILTERING_TOKEN,
      "Control noise detection for CDEF/restoration filtering, default is 2 [0: off, 1: both CDEF and restoration are "
      "on 2: default tune behavior, 3: CDEF only, 4: restoration only)]"},
+    // Perceptual-bias dynamic mini-GOP
+    {PSY_BIAS_DYNAMIC_MG_TOKEN,
+     "Perceptual-bias dynamic mini-GOP, default is 0 [-2: print mini-GOP distortion, 0: off, 1: on]"},
     {CDEF_SCALING_TOKEN,
      "Controls scaling of the CDEF strength computation, default is 15 (1x scaling) [1: minimum, 8: ~0.5x, 30: 2x]"},
     // Zones
@@ -1474,6 +1478,9 @@ ConfigEntry config_entry[] = {
 
     // Noise adaptive filtering
     {NOISE_ADAPTIVE_FILTERING_TOKEN, "NoiseAdaptiveFiltering", set_cfg_generic_token},
+
+    // Perceptual-bias dynamic mini-GOP
+    {PSY_BIAS_DYNAMIC_MG_TOKEN, "PsyBiasDynamicMg", set_cfg_generic_token},
 
     // CDEF scaling
     {CDEF_SCALING_TOKEN, "CDEFScaling", set_cfg_generic_token},

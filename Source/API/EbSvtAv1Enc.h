@@ -1285,6 +1285,19 @@ typedef struct EbSvtAv1EncConfiguration {
      */
     bool multiply_min_keyint;
 
+    /**
+     * @brief psy_bias_dynamic_mg
+     *
+     * Use the perceptual-bias dynamic mini-GOP decision. When enabled, the
+     * encoder forces Dynamic GoP on and selects the 3L/4L/5L/6L mini-GOP
+     * structure from the early-HME distortion of each mini-GOP.
+     *
+     * -2: print the mini-GOP distortion used for the split decision
+     *  0: off (default)
+     *  1: on
+     */
+    int8_t psy_bias_dynamic_mg;
+
     // clang-format off
     /* Add 128 Byte Padding to Struct to avoid changing the size of the public configuration struct */
     uint8_t padding[128
@@ -1321,6 +1334,7 @@ typedef struct EbSvtAv1EncConfiguration {
         - sizeof(bool) // hide_banner
         - sizeof(uint8_t) // alt_dlf
         - sizeof(bool) // multiply_min_keyint
+        - sizeof(int8_t) // psy_bias_dynamic_mg
     ];
     // clang-format on
 } EbSvtAv1EncConfiguration;

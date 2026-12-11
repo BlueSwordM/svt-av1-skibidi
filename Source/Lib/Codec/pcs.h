@@ -1175,6 +1175,9 @@ typedef struct PictureParentControlSet {
     int8_t  sframe_qp_offset;
     int     vmaf_sharpening_amount;
     int32_t vmaf_max_delta;
+
+    // `--psy-bias-dynamic-mg`
+    uint64_t balancing_mg_dist;
 } PictureParentControlSet;
 
 typedef struct TplDispResults {

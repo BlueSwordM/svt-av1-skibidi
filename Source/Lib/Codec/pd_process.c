@@ -754,6 +754,83 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
                            mv_in_out_count_mid_start);
 }
 
+#define PSY_BIAS_DYNAMIC_MG_L6_THR 16 * 16 * 6
+#define PSY_BIAS_DYNAMIC_MG_L5_THR 16 * 16 * 10
+
+static const uint8_t psy_bias_dynamic_mg_index_array[] = {
+    L6_INDEX,
+    L5_0_INDEX, L5_1_INDEX,
+    L4_0_INDEX, L4_1_INDEX, L4_2_INDEX, L4_3_INDEX,
+    L3_0_INDEX, L3_1_INDEX, L3_2_INDEX, L3_3_INDEX, L3_4_INDEX, L3_5_INDEX, L3_6_INDEX, L3_7_INDEX,
+};
+#define PSY_BIAS_DYNAMIC_MG_L6_INDEX 0
+#define PSY_BIAS_DYNAMIC_MG_L5_0_INDEX 1
+#define PSY_BIAS_DYNAMIC_MG_L5_1_INDEX 2
+#define PSY_BIAS_DYNAMIC_MG_L4_0_INDEX 3
+#define PSY_BIAS_DYNAMIC_MG_L4_1_INDEX 4
+#define PSY_BIAS_DYNAMIC_MG_L4_2_INDEX 5
+#define PSY_BIAS_DYNAMIC_MG_L4_3_INDEX 6
+#define PSY_BIAS_DYNAMIC_MG_L3_0_INDEX 7
+#define PSY_BIAS_DYNAMIC_MG_L3_1_INDEX 8
+#define PSY_BIAS_DYNAMIC_MG_L3_2_INDEX 9
+#define PSY_BIAS_DYNAMIC_MG_L3_3_INDEX 10
+#define PSY_BIAS_DYNAMIC_MG_L3_4_INDEX 11
+#define PSY_BIAS_DYNAMIC_MG_L3_5_INDEX 12
+#define PSY_BIAS_DYNAMIC_MG_L3_6_INDEX 13
+#define PSY_BIAS_DYNAMIC_MG_L3_7_INDEX 14
+
+// Return true if all done
+static bool psy_bias_dynamic_mg_l6_l5(EncodeContext *enc_ctx, PictureDecisionContext *ctx, uint8_t top_index, uint8_t sub_index, uint64_t thr) {
+    if (ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[top_index]] == false) {
+        early_hme(ctx, (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index - 1]->object_ptr,
+                       (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index]->object_ptr);
+        if (ctx->norm_dist > thr) {
+            // fprintf(stderr, "%llu ", ctx->norm_dist);
+            ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[top_index]] = true;
+            ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[sub_index]] = false;
+            ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[sub_index + 1]] = false;
+        }
+        else {
+            for (uint8_t i = svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index; i <= svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index; i++)
+                ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = ctx->norm_dist;
+            return true;
+        }
+    }
+    return false;
+}
+static bool psy_bias_dynamic_mg_l4(EncodeContext *enc_ctx, PictureDecisionContext *ctx, uint8_t top_index, uint8_t sub_index) {
+    if (ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[top_index]] == false) {
+        early_hme(ctx, (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index - 1]->object_ptr,
+                       (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index]->object_ptr);
+        for (uint8_t i = svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index; i <= svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index; i++)
+            ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = ctx->norm_dist;
+        return true;
+    }
+    else {
+        if (ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[sub_index]] == false)
+            early_hme(ctx, (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[enc_ctx->pre_assignment_buffer_count - 1]->object_ptr,
+                           (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index]->object_ptr);
+        else
+            ctx->norm_dist = 0;
+        for (uint8_t i = svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index; i <= enc_ctx->pre_assignment_buffer_count - 1; i++)
+            ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = ctx->norm_dist;
+        return true;
+    }
+}
+static void psy_bias_dynamic_mg(EncodeContext *enc_ctx, PictureDecisionContext *ctx) {
+    // fprintf(stderr, "\n%03u / C / ", enc_ctx->intra_period_position);
+    if (!psy_bias_dynamic_mg_l6_l5(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L6_INDEX, PSY_BIAS_DYNAMIC_MG_L5_0_INDEX, PSY_BIAS_DYNAMIC_MG_L6_THR)) {
+        if (!psy_bias_dynamic_mg_l6_l5(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L5_0_INDEX, PSY_BIAS_DYNAMIC_MG_L4_0_INDEX, PSY_BIAS_DYNAMIC_MG_L5_THR)) {
+            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_0_INDEX, PSY_BIAS_DYNAMIC_MG_L3_0_INDEX);
+            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_1_INDEX, PSY_BIAS_DYNAMIC_MG_L3_2_INDEX);
+        }
+        if (!psy_bias_dynamic_mg_l6_l5(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L5_1_INDEX, PSY_BIAS_DYNAMIC_MG_L4_2_INDEX, PSY_BIAS_DYNAMIC_MG_L5_THR)) {
+            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_2_INDEX, PSY_BIAS_DYNAMIC_MG_L3_4_INDEX);
+            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_3_INDEX, PSY_BIAS_DYNAMIC_MG_L3_6_INDEX);
+        }
+    }
+}
+
 /***************************************************************************************************
 * Initializes mini GOP activity array
 *
@@ -833,8 +910,23 @@ static void initialize_mini_gop_activity_array(SequenceControlSet* scs, PictureP
         ctx->mini_gop_activity_array[L2_0_INDEX] = false;
     }
 
+    // `--psy-bias-dynamic-mg`
+    if (scs->enable_dg && scs->static_config.psy_bias_dynamic_mg) {
+        psy_bias_dynamic_mg(enc_ctx, ctx);
+        if (scs->static_config.psy_bias_dynamic_mg == -2) {
+            if (ctx->prev_delayed_intra && ctx->prev_delayed_intra->picture_number == 0) {
+                fprintf(stderr, "\nSvt[info]: -------------------------------------------");
+                fprintf(stderr, "\nSvt[info]: psy-bias-dynamic-mg has been set to print mode");
+                fprintf(stderr, "\nSvt[info]: It will now print the dist for each mini-gop here");
+                fprintf(stderr, "\nSvt[info]: -------------------------------------------");
+            }
+            fprintf(stderr, "\nSvt[info]: Mini-gop dist / Mini-gop %3u / ", enc_ctx->intra_period_position);
+            for (uint8_t i = 0; i <= enc_ctx->pre_assignment_buffer_count - 1; i++)
+                fprintf(stderr, "%4llu ", ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist);
+        }
+    }
     // 6L vs. 5L
-    if (scs->enable_dg && ctx->mini_gop_activity_array[L6_INDEX] == false) {
+    else if (scs->enable_dg && ctx->mini_gop_activity_array[L6_INDEX] == false) {
         PictureParentControlSet* start_pcs = (PictureParentControlSet*)enc_ctx->pre_assignment_buffer[0]->object_ptr;
         PictureParentControlSet* mid_pcs =
             (PictureParentControlSet*)enc_ctx
