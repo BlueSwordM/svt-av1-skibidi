@@ -1054,6 +1054,11 @@ EbErrorType svt_av1_verify_settings(SequenceControlSet* scs) {
         return_error = EB_ErrorBadParameter;
     }
 
+    if (config->psy_bias_dynamic_mg != 0 && config->psy_bias_dynamic_mg != 1 && config->psy_bias_dynamic_mg != -2) {
+        SVT_ERROR("Psy-bias-dynamic-mg must be -2 (print), 0 (off) or 1 (on)\n");
+        return_error = EB_ErrorBadParameter;
+    }
+
     if (config->cdef_scaling < 1 || config->cdef_scaling > 30) {
         SVT_ERROR("Cdef-scaling must be between 1 and 30\n");
         return_error = EB_ErrorBadParameter;
@@ -1279,6 +1284,7 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->enable_daala_filtering   = 0;
     config_ptr->low_memory               = false;
     config_ptr->hide_banner              = false;
+    config_ptr->psy_bias_dynamic_mg      = 0;
     return return_error;
 }
 
@@ -2938,6 +2944,7 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"startup-qp-offset", &config_struct->startup_qp_offset},
         {"noise-size", &config_struct->noise_size},
         {"enable-qmpsnr", &config_struct->enable_qmpsnr},
+        {"psy-bias-dynamic-mg", &config_struct->psy_bias_dynamic_mg},
     };
 
     const size_t int8_opts_size = sizeof(int8_opts) / sizeof(int8_opts[0]);

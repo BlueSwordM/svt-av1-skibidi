@@ -631,3 +631,12 @@ When enabled, the `--luminance-qp-bias` parameter enables frame-level luma bias 
 ### `--sharpness [-7-7]`
 The `--sharpness` parameter allows users to manually configure deblocking loop filter sharpness, and it also affects rate control. It is used in Tune 3 (IQ) and Tune 4 (MS_SSIM), which is designed for still image compression; that being said, it still may be useful for perceptual fidelity in video.
 By default, sharpness is set to 0.
+
+### `--psy-bias-dynamic-mg [-2,0-1]`
+`--psy-bias-dynamic-mg` enables a perceptual-bias dynamic mini-GOP decision. The encoder measures
+the early-HME distortion of each mini-GOP and selects the 3L/4L/5L/6L prediction structure that
+best matches the source. When enabled, Dynamic GoP is forced on.
+
+- **-2** prints the mini-GOP distortion used for the split decision.
+- **0** disables the feature, the default value.
+- **1** enables the feature.
