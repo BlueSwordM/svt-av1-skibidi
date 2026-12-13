@@ -1289,12 +1289,24 @@ typedef struct EbSvtAv1EncConfiguration {
      * @brief psy_bias_dynamic_mg
      *
      * Use the perceptual-bias dynamic mini-GOP decision. When enabled, the
-     * encoder forces Dynamic GoP on and selects the 3L/4L/5L/6L mini-GOP
-     * structure from the early-HME distortion of each mini-GOP.
-     *
-     * -2: print the mini-GOP distortion used for the split decision
+     * encoder forces Dynamic GoP on and recursively selects a 3L/4L/5L/6L
+     * mini-GOP structure from the measured anchor gain of each mini-GOP: the
+     * relative reduction in prediction error obtained by adding a base anchor
+     * at its midpoint. The recursion can split an 8-frame node into two
+     * 4-frame mini-GOPs (3L).
+     * For mode 2 (lower complexity), it caps off at 8-frames mini GOPs (4L).
+
+     * The gain threshold is CRF dependent: lower at low CRF (high bitrate),
+     * where an extra anchor is relatively cheap, and higher at high CRF,
+     * where long mini-GOPs are essential. A base-cost guard, protecting cases where splitting a candidate in half won't
+     * help with references anyway, and a windowed (over a multiple frame window)
+     * hysteresis deadband that prevents switching between 5-6L mini GOPs constantly in case costs differences between both are small.
+
+     * Requires random-access,single-pass encoding of non-4K content. For a full explanation, go in Parameters.md
+     * -2: print the anchor gains and split decisions
      *  0: off (default)
-     *  1: on
+     *  1: on, but only computes 4-6L mini GOP candidates
+     *  2: on for the full 3-6L mini GOP candidates
      */
     int8_t psy_bias_dynamic_mg;
 

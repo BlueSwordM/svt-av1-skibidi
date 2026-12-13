@@ -1204,7 +1204,7 @@ ConfigDescription config_entry_psychovisual[] = {
      "on 2: default tune behavior, 3: CDEF only, 4: restoration only)]"},
     // Perceptual-bias dynamic mini-GOP
     {PSY_BIAS_DYNAMIC_MG_TOKEN,
-     "Perceptual-bias dynamic mini-GOP, default is 0 [-2: print mini-GOP distortion, 0: off, 1: on]"},
+     "Perceptual-bias dynamic mini-GOP (anchor-gain decision), default is 0 [-2: print gains, 0: off, 1: on]"},
     {CDEF_SCALING_TOKEN,
      "Controls scaling of the CDEF strength computation, default is 15 (1x scaling) [1: minimum, 8: ~0.5x, 30: 2x]"},
     // Zones

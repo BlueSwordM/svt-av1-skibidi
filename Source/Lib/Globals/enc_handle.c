@@ -4399,19 +4399,24 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
 
     scs->list0_only_base = scs->static_config.enc_mode > ENC_M2;
 
-    // `--psy-bias-dynamic-mg` requires Dynamic GoP, including in rate-control
-    // configurations where it is normally disabled below.
-    if (!!scs->static_config.psy_bias_dynamic_mg)
-        scs->static_config.enable_dg = 1;
-
-    if (!scs->static_config.psy_bias_dynamic_mg &&
-        (scs->static_config.rate_control_mode == SVT_AV1_RC_MODE_VBR ||
-         scs->static_config.rate_control_mode == SVT_AV1_RC_MODE_CBR || scs->input_resolution >= INPUT_SIZE_4K_RANGE ||
-         scs->static_config.pred_structure != RANDOM_ACCESS || scs->static_config.pass != ENC_SINGLE_PASS)) {
-        scs->enable_dg = 0;
-    } else {
-        scs->enable_dg = scs->static_config.enable_dg;
+    // Dynamic GoP is only meaningful for random-access, single-pass encoding
+    // of non-4K content.  `--psy-bias-dynamic-mg` builds on it, so refuse to
+    // silently force Dynamic GoP into configurations where the rest of the
+    // encoder does not support it.
+    const bool dg_unsupported = (scs->static_config.rate_control_mode == SVT_AV1_RC_MODE_VBR ||
+                                 scs->static_config.rate_control_mode == SVT_AV1_RC_MODE_CBR ||
+                                 scs->input_resolution >= INPUT_SIZE_4K_RANGE ||
+                                 scs->static_config.pred_structure != RANDOM_ACCESS ||
+                                 scs->static_config.pass != ENC_SINGLE_PASS);
+    if (scs->static_config.psy_bias_dynamic_mg && dg_unsupported) {
+        SVT_WARN("`--psy-bias-dynamic-mg` requires random-access single-pass encoding of non-4K content; "
+                 "disabling the feature\n");
+        scs->static_config.psy_bias_dynamic_mg = 0;
     }
+    if (scs->static_config.psy_bias_dynamic_mg) {
+        scs->static_config.enable_dg = 1;
+    }
+    scs->enable_dg = dg_unsupported ? 0 : scs->static_config.enable_dg;
     // Set hbd_md OFF for high encode modes or bitdepth < 10
     if (SVT_EFFECTIVE_BIT_DEPTH(scs->static_config.encoder_bit_depth) < 10) {
         scs->enable_hbd_mode_decision = 0;

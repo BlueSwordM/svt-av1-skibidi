@@ -241,6 +241,7 @@ EbErrorType svt_aom_picture_decision_context_ctor(EbThreadContext* thread_ctx, c
     pd_ctx->me_fifo_ptr       = svt_system_resource_get_producer_fifo(enc_handle_ptr->me_pool_ptr, 0);
 
     pd_ctx->mg_progress_id                    = 0;
+    pd_ctx->psy_mg_prev_split                 = -1;
     pd_ctx->last_i_noise_levels_log1p_fp16[0] = 0;
     pd_ctx->transition_detected               = -1;
     pd_ctx->sframe_poc                        = 0;
@@ -754,81 +755,198 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
                            mv_in_out_count_mid_start);
 }
 
-#define PSY_BIAS_DYNAMIC_MG_L6_THR 16 * 16 * 6
-#define PSY_BIAS_DYNAMIC_MG_L5_THR 16 * 16 * 10
+/*
+ * `--psy-bias-dynamic-mg` (implementation A: normalised anchor-gain RD)
+ *
+ * The stock dynamic-GoP detector compares the distortion of a mini-GOP with a
+ * fixed, absolute SAD threshold.  That threshold is not comparable across
+ * resolutions, bit depths, grain and detail levels: on some sources the
+ * detector never fires, on others it fires on every window.
+ *
+ * This implementation asks a different question: does the mini-GOP actually
+ * benefit from an extra anchor?  For a node of length L, the split adds a
+ * base anchor at the midpoint.  We measure the prediction error of the
+ * farthest frame of the node from the old anchor (far) and from the new
+ * anchor (near).  The relative reduction (far - near) / far is the
+ * "anchor gain".  It is scale free and is a direct proxy for the reduction
+ * in prediction drift that the extra base buys.  Splitting is only allowed
+ * when the gain is large enough, the node is not static, and the new base
+ * itself is not much harder to predict than the old anchor (base-cost guard).
+ *
+ * The bar for splitting is CRF dependent, and it moves in the direction the
+ * rate economics dictate: at low CRF (high bitrate) an extra base anchor is
+ * a small relative overhead, and shorter mini-GOPs help keep grain/detail
+ * and avoid temporal quality pumping through deep B-frame layers, so the bar
+ * is lower.  At high CRF (starved bitrate) the anchor consumes a
+ * disproportionate share of the budget and long mini-GOPs are essential;
+ * splitting mostly produces another heavily quantized inter-predicted anchor
+ * rather than resetting error, so the bar is higher.  A small cross-window
+ * hysteresis keeps the structure from oscillating.
+ */
 
-static const uint8_t psy_bias_dynamic_mg_index_array[] = {
-    L6_INDEX,
-    L5_0_INDEX, L5_1_INDEX,
-    L4_0_INDEX, L4_1_INDEX, L4_2_INDEX, L4_3_INDEX,
-    L3_0_INDEX, L3_1_INDEX, L3_2_INDEX, L3_3_INDEX, L3_4_INDEX, L3_5_INDEX, L3_6_INDEX, L3_7_INDEX,
-};
-#define PSY_BIAS_DYNAMIC_MG_L6_INDEX 0
-#define PSY_BIAS_DYNAMIC_MG_L5_0_INDEX 1
-#define PSY_BIAS_DYNAMIC_MG_L5_1_INDEX 2
-#define PSY_BIAS_DYNAMIC_MG_L4_0_INDEX 3
-#define PSY_BIAS_DYNAMIC_MG_L4_1_INDEX 4
-#define PSY_BIAS_DYNAMIC_MG_L4_2_INDEX 5
-#define PSY_BIAS_DYNAMIC_MG_L4_3_INDEX 6
-#define PSY_BIAS_DYNAMIC_MG_L3_0_INDEX 7
-#define PSY_BIAS_DYNAMIC_MG_L3_1_INDEX 8
-#define PSY_BIAS_DYNAMIC_MG_L3_2_INDEX 9
-#define PSY_BIAS_DYNAMIC_MG_L3_3_INDEX 10
-#define PSY_BIAS_DYNAMIC_MG_L3_4_INDEX 11
-#define PSY_BIAS_DYNAMIC_MG_L3_5_INDEX 12
-#define PSY_BIAS_DYNAMIC_MG_L3_6_INDEX 13
-#define PSY_BIAS_DYNAMIC_MG_L3_7_INDEX 14
+#define PSY_MG_MIN_SPLIT_LEN 8 // 3L: allow an 8-frame node to split into two 4-frame leaves
+#define PSY_MG_STATIC_FLOOR (16 * 16 * 2)
 
-// Return true if all done
-static bool psy_bias_dynamic_mg_l6_l5(EncodeContext *enc_ctx, PictureDecisionContext *ctx, uint8_t top_index, uint8_t sub_index, uint64_t thr) {
-    if (ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[top_index]] == false) {
-        early_hme(ctx, (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index - 1]->object_ptr,
-                       (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index]->object_ptr);
-        if (ctx->norm_dist > thr) {
-            // fprintf(stderr, "%llu ", ctx->norm_dist);
-            ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[top_index]] = true;
-            ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[sub_index]] = false;
-            ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[sub_index + 1]] = false;
-        }
-        else {
-            for (uint8_t i = svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index; i <= svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index; i++)
-                ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = ctx->norm_dist;
-            return true;
+typedef struct PsyMgNodeMetrics {
+    uint64_t far;
+    uint64_t near;
+    uint64_t base;
+    uint32_t gain;
+} PsyMgNodeMetrics;
+
+static int psy_mg_node_index(uint32_t start, uint32_t len) {
+    for (uint32_t i = 0; i < MINI_GOP_MAX_COUNT; ++i) {
+        const MiniGopStats* st = svt_aom_get_mini_gop_stats(i);
+        if (st->start_index == start && st->length == len) {
+            return (int)i;
         }
     }
-    return false;
+    return -1;
 }
-static bool psy_bias_dynamic_mg_l4(EncodeContext *enc_ctx, PictureDecisionContext *ctx, uint8_t top_index, uint8_t sub_index) {
-    if (ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[top_index]] == false) {
-        early_hme(ctx, (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index - 1]->object_ptr,
-                       (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index]->object_ptr);
-        for (uint8_t i = svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index; i <= svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->end_index; i++)
-            ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = ctx->norm_dist;
-        return true;
+
+static uint64_t psy_mg_measure_pair(EncodeContext* enc_ctx, PictureDecisionContext* ctx, uint32_t src_idx,
+                                    uint32_t ref_idx) {
+    early_hme(ctx,
+              (PictureParentControlSet*)enc_ctx->pre_assignment_buffer[src_idx]->object_ptr,
+              (PictureParentControlSet*)enc_ctx->pre_assignment_buffer[ref_idx]->object_ptr);
+    return ctx->norm_dist;
+}
+
+static uint32_t psy_mg_gain_threshold_pct(SequenceControlSet* scs, uint32_t depth) {
+    // QP carries the CRF value in CRF mode.  CRF 20 -> 15%, CRF 30 -> 25%,
+    // CRF 40 -> 35%: anchors are relatively cheap at high bitrate and
+    // expensive at low bitrate.  Sub-splits are already justified by the
+    // parent split, so they use a slightly lower threshold.
+    int thr = (int)scs->static_config.qp - 5;
+    thr     = CLIP3(10, 50, thr);
+    if (depth > 0) {
+        thr = (thr * 4) / 5;
     }
-    else {
-        if (ctx->mini_gop_activity_array[psy_bias_dynamic_mg_index_array[sub_index]] == false)
-            early_hme(ctx, (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[enc_ctx->pre_assignment_buffer_count - 1]->object_ptr,
-                           (PictureParentControlSet *)enc_ctx->pre_assignment_buffer[svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index]->object_ptr);
-        else
-            ctx->norm_dist = 0;
-        for (uint8_t i = svt_aom_get_mini_gop_stats(psy_bias_dynamic_mg_index_array[top_index])->start_index; i <= enc_ctx->pre_assignment_buffer_count - 1; i++)
-            ((PictureParentControlSet *)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = ctx->norm_dist;
-        return true;
+    return (uint32_t)thr;
+}
+
+static void psy_mg_set_leaf_dist(EncodeContext* enc_ctx, uint32_t start, uint32_t len, uint64_t dist) {
+    const uint32_t end = MIN(start + len, enc_ctx->pre_assignment_buffer_count);
+    for (uint32_t i = start; i < end; ++i) {
+        ((PictureParentControlSet*)enc_ctx->pre_assignment_buffer[i]->object_ptr)->balancing_mg_dist = dist;
     }
 }
-static void psy_bias_dynamic_mg(EncodeContext *enc_ctx, PictureDecisionContext *ctx) {
-    // fprintf(stderr, "\n%03u / C / ", enc_ctx->intra_period_position);
-    if (!psy_bias_dynamic_mg_l6_l5(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L6_INDEX, PSY_BIAS_DYNAMIC_MG_L5_0_INDEX, PSY_BIAS_DYNAMIC_MG_L6_THR)) {
-        if (!psy_bias_dynamic_mg_l6_l5(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L5_0_INDEX, PSY_BIAS_DYNAMIC_MG_L4_0_INDEX, PSY_BIAS_DYNAMIC_MG_L5_THR)) {
-            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_0_INDEX, PSY_BIAS_DYNAMIC_MG_L3_0_INDEX);
-            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_1_INDEX, PSY_BIAS_DYNAMIC_MG_L3_2_INDEX);
+
+static bool psy_mg_eval_split(EncodeContext* enc_ctx, PictureDecisionContext* ctx, SequenceControlSet* scs, uint32_t start,
+                              uint32_t len, uint32_t depth, PsyMgNodeMetrics* m) {
+    if (len < PSY_MG_MIN_SPLIT_LEN || start + len > enc_ctx->pre_assignment_buffer_count) {
+        return false;
+    }
+    const uint32_t far_idx = start + len - 2; // end-1: the deepest non-base frame
+    const uint32_t mid     = start + (len >> 1);
+
+    m->far  = psy_mg_measure_pair(enc_ctx, ctx, far_idx, start);
+    m->near = psy_mg_measure_pair(enc_ctx, ctx, far_idx, mid);
+
+    const int64_t diff = (int64_t)m->far - (int64_t)m->near;
+    m->gain            = (diff > 0 && m->far > 0) ? (uint32_t)((diff * 100) / (int64_t)m->far) : 0;
+
+    if (m->far < PSY_MG_STATIC_FLOOR) {
+        return false;
+    }
+
+    uint32_t thr = psy_mg_gain_threshold_pct(scs, depth);
+    if (depth == 0 && start == 0 && ctx->psy_mg_prev_split >= 0) {
+        // Deadband against structure pumping between adjacent windows.
+        thr = ctx->psy_mg_prev_split ? (thr > 5 ? thr - 5 : 0) : MIN(thr + 5, 60);
+    }
+    if (m->gain < thr) {
+        return false;
+    }
+
+    // Only pay for the base-cost probe when the anchor gain justifies a split.
+    m->base = psy_mg_measure_pair(enc_ctx, ctx, mid, start);
+    // If the new anchor itself is much harder to predict than the old one,
+    // the extra base is likely to be an expensive frame rather than a help.
+    return m->base / 3 <= m->far;
+}
+
+static void psy_mg_decide_recursive(EncodeContext* enc_ctx, PictureDecisionContext* ctx, SequenceControlSet* scs,
+                                    uint32_t start, uint32_t len, uint32_t depth) {
+    PsyMgNodeMetrics m = {0};
+    const bool       split = psy_mg_eval_split(enc_ctx, ctx, scs, start, len, depth, &m);
+
+    if (scs->static_config.psy_bias_dynamic_mg == -2) {
+        fprintf(stderr,
+                "\nSvt[info]: psy-mg node %2u..%2u len %2u far %6llu near %6llu base %6llu gain %3u%% -> %s",
+                start,
+                start + len - 1,
+                len,
+                (unsigned long long)m.far,
+                (unsigned long long)m.near,
+                (unsigned long long)m.base,
+                m.gain,
+                split ? "split" : "keep");
+    }
+
+    if (!split) {
+        uint64_t leaf_dist = m.far;
+        // Deep leaves are not probed during normal operation.  In print mode
+        // probe them so the per-frame distortion report is meaningful.
+        if (leaf_dist == 0 && len >= 4 && scs->static_config.psy_bias_dynamic_mg == -2) {
+            leaf_dist = psy_mg_measure_pair(enc_ctx, ctx, start + len - 2, start);
         }
-        if (!psy_bias_dynamic_mg_l6_l5(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L5_1_INDEX, PSY_BIAS_DYNAMIC_MG_L4_2_INDEX, PSY_BIAS_DYNAMIC_MG_L5_THR)) {
-            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_2_INDEX, PSY_BIAS_DYNAMIC_MG_L3_4_INDEX);
-            psy_bias_dynamic_mg_l4(enc_ctx, ctx, PSY_BIAS_DYNAMIC_MG_L4_3_INDEX, PSY_BIAS_DYNAMIC_MG_L3_6_INDEX);
+        psy_mg_set_leaf_dist(enc_ctx, start, len, leaf_dist);
+        return;
+    }
+
+    const int idx = psy_mg_node_index(start, len);
+    const int c0  = psy_mg_node_index(start, len >> 1);
+    const int c1  = psy_mg_node_index(start + (len >> 1), len >> 1);
+    if (idx < 0 || c0 < 0 || c1 < 0) {
+        psy_mg_set_leaf_dist(enc_ctx, start, len, m.far);
+        return;
+    }
+    ctx->mini_gop_activity_array[idx] = true;
+    ctx->mini_gop_activity_array[c0]  = false;
+    ctx->mini_gop_activity_array[c1]  = false;
+
+    psy_mg_decide_recursive(enc_ctx, ctx, scs, start, len >> 1, depth + 1);
+    psy_mg_decide_recursive(enc_ctx, ctx, scs, start + (len >> 1), len >> 1, depth + 1);
+}
+
+static uint32_t psy_mg_count_leaves(PictureDecisionContext* ctx, uint32_t count) {
+    uint32_t n = 0;
+    for (uint32_t idx = 0; idx < MINI_GOP_MAX_COUNT;) {
+        const MiniGopStats* st = svt_aom_get_mini_gop_stats(idx);
+        if (!ctx->mini_gop_activity_array[idx] && st->end_index < count) {
+            ++n;
+            idx += mini_gop_offset[st->hierarchical_levels - MIN_HIERARCHICAL_LEVEL];
+        } else {
+            ++idx;
         }
     }
+    return n;
+}
+
+static void psy_bias_dynamic_mg(EncodeContext* enc_ctx, PictureDecisionContext* ctx, SequenceControlSet* scs) {
+    const uint32_t count = enc_ctx->pre_assignment_buffer_count;
+    if (count < 4) {
+        ctx->psy_mg_prev_split = -1;
+        return;
+    }
+
+    const uint32_t leaves_before = psy_mg_count_leaves(ctx, count);
+
+    // Refine the partition that the regular (incomplete-window-aware)
+    // initialisation produced.  Only fully contained nodes are considered.
+    for (uint32_t idx = 0; idx < MINI_GOP_MAX_COUNT;) {
+        const MiniGopStats* st = svt_aom_get_mini_gop_stats(idx);
+        if (!ctx->mini_gop_activity_array[idx] && st->end_index < count) {
+            psy_mg_decide_recursive(enc_ctx, ctx, scs, st->start_index, st->length, 0);
+            idx += mini_gop_offset[st->hierarchical_levels - MIN_HIERARCHICAL_LEVEL];
+        } else {
+            ++idx;
+        }
+    }
+
+    const uint32_t leaves_after = psy_mg_count_leaves(ctx, count);
+    ctx->psy_mg_prev_split      = (int8_t)(leaves_after > leaves_before);
 }
 
 /***************************************************************************************************
@@ -912,7 +1030,7 @@ static void initialize_mini_gop_activity_array(SequenceControlSet* scs, PictureP
 
     // `--psy-bias-dynamic-mg`
     if (scs->enable_dg && scs->static_config.psy_bias_dynamic_mg) {
-        psy_bias_dynamic_mg(enc_ctx, ctx);
+        psy_bias_dynamic_mg(enc_ctx, ctx, scs);
         if (scs->static_config.psy_bias_dynamic_mg == -2) {
             if (ctx->prev_delayed_intra && ctx->prev_delayed_intra->picture_number == 0) {
                 fprintf(stderr, "\nSvt[info]: -------------------------------------------");

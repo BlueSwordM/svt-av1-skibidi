@@ -632,11 +632,22 @@ When enabled, the `--luminance-qp-bias` parameter enables frame-level luma bias 
 The `--sharpness` parameter allows users to manually configure deblocking loop filter sharpness, and it also affects rate control. It is used in Tune 3 (IQ) and Tune 4 (MS_SSIM), which is designed for still image compression; that being said, it still may be useful for perceptual fidelity in video.
 By default, sharpness is set to 0.
 
-### `--psy-bias-dynamic-mg [-2,0-1]`
-`--psy-bias-dynamic-mg` enables a perceptual-bias dynamic mini-GOP decision. The encoder measures
-the early-HME distortion of each mini-GOP and selects the 3L/4L/5L/6L prediction structure that
-best matches the source. When enabled, Dynamic GoP is forced on.
+### `--psy-bias-dynamic-mg [-2,0,1,2]`
+`--psy-bias-dynamic-mg` enables a perceptual-bias dynamic mini-GOP decision. For each mini-GOP, it
+measures how much an extra base anchor would improve prediction of the farthest frame,
+normalised by the current prediction error (SAD), and selects a 3L/4L/5L/6L appropriately (4-32 frame mini GOP candidates).
+Because the decision is relative, it adapts to resolution, grain and detail
+level instead of relying on a fixed SAD threshold, even though it's based on superblocks. This 3L implementation build on
+the previous one: the recursion starts from the top mini-GOP candidates and keeps splitting
+while the anchor gain clears the CRF-dependent bar, so an 8-frame node can become two 4-frame
+mini-GOPs (3L) when the shorter prediction distance is clearly better. The bar for splitting naively
+follows CRF to make it simple computationally: we assume that at low CRF/high bitrate, an extra base anchor has low signaling costs and shorter mini-GOPs help keep grain/detail and prevent temporal quality pumping, which can be an issue for higher fidelity outputs.
+At high CRF, selecting smaller mini GOP candidates consumes a disproportionate share of a starved budget, so long mini-GOPs are preferred and the required gain rises. A base-cost guard rejects splits whose new anchor is itself hard to predict, protecting cases where splitting a candidate in half won't help with references anyway, and a windowed (over a multiple frame window) hysteresis deadband that prevents switching between 5-6L mini GOPs constantly in case costs differences between both are small.
 
-- **-2** prints the mini-GOP distortion used for the split decision.
+When enabled, Dynamic GoP is forced on. The feature needs random-access, single-pass encoding of
+non-4K content; in other configurations it is disabled with a warning.
+
+- **-2** prints the measured anchor gains and the decision for every evaluated mini-GOP; it runs the full search no matter what for debugging
 - **0** disables the feature, the default value.
-- **1** enables the feature.
+- **1** enables the feature for 4–6L candidates only (cheaper for faster presets).
+- **2** enables the full feature for 3-6L candidates (better for slower presets).

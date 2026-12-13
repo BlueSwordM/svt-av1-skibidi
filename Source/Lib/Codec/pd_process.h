@@ -134,6 +134,8 @@ typedef struct PictureDecisionContext {
     uint8_t  perc_active;
     int16_t  mv_in_out_count;
     bool     enable_startup_mg;
+    // `--psy-bias-dynamic-mg` cross-window hysteresis
+    int8_t   psy_mg_prev_split;
     uint32_t filt_to_unfilt_diff;
     bool     list0_only;
     bool     is_startup_gop;
