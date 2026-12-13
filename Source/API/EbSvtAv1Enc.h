@@ -1296,12 +1296,6 @@ typedef struct EbSvtAv1EncConfiguration {
      * 4-frame mini-GOPs (3L).
      * For mode 2 (lower complexity), it caps off at 8-frames mini GOPs (4L).
 
-     * The gain threshold is CRF dependent: lower at low CRF (high bitrate),
-     * where an extra anchor is relatively cheap, and higher at high CRF,
-     * where long mini-GOPs are essential. A base-cost guard, protecting cases where splitting a candidate in half won't
-     * help with references anyway, and a windowed (over a multiple frame window)
-     * hysteresis deadband that prevents switching between 5-6L mini GOPs constantly in case costs differences between both are small.
-
      * Requires random-access,single-pass encoding of non-4K content. For a full explanation, go in Parameters.md
      * -2: print the anchor gains and split decisions
      *  0: off (default)
