@@ -1054,8 +1054,9 @@ EbErrorType svt_av1_verify_settings(SequenceControlSet* scs) {
         return_error = EB_ErrorBadParameter;
     }
 
-    if (config->psy_bias_dynamic_mg != 0 && config->psy_bias_dynamic_mg != 1 && config->psy_bias_dynamic_mg != -2) {
-        SVT_ERROR("Psy-bias-dynamic-mg must be -2 (print), 0 (off) or 1 (on)\n");
+    if (config->psy_bias_dynamic_mg != 0 && config->psy_bias_dynamic_mg != 1 && config->psy_bias_dynamic_mg != 2 &&
+        config->psy_bias_dynamic_mg != -2) {
+        SVT_ERROR("Psy-bias-dynamic-mg must be -2 (print), 0 (off), 1 (4-6L) or 2 (3-6L)\n");
         return_error = EB_ErrorBadParameter;
     }
 

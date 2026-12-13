@@ -784,7 +784,7 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
  * hysteresis keeps the structure from oscillating.
  */
 
-#define PSY_MG_MIN_SPLIT_LEN 8 // 3L: allow an 8-frame node to split into two 4-frame leaves
+#define PSY_MG_MIN_SPLIT_LEN 8 // absolute shortest split (3L, 4-frame leaves)
 #define PSY_MG_STATIC_FLOOR (16 * 16 * 2)
 
 typedef struct PsyMgNodeMetrics {
@@ -812,6 +812,15 @@ static uint64_t psy_mg_measure_pair(EncodeContext* enc_ctx, PictureDecisionConte
     return ctx->norm_dist;
 }
 
+// Shortest node that may split.  Mode 1 computes the 4-6L candidates only
+// (8-frame leaves and longer); mode 2 and the -2 print mode also evaluate the
+// 8-frame -> two 4-frame split (3L).  The extra level costs three pair
+// measurements per candidate, so it is opt-in for fast presets.
+static uint32_t psy_mg_min_split_len(SequenceControlSet* scs) {
+    const int mode = scs->static_config.psy_bias_dynamic_mg;
+    return (mode == 2 || mode == -2) ? PSY_MG_MIN_SPLIT_LEN : 16;
+}
+
 static uint32_t psy_mg_gain_threshold_pct(SequenceControlSet* scs, uint32_t depth) {
     // QP carries the CRF value in CRF mode.  CRF 20 -> 15%, CRF 30 -> 25%,
     // CRF 40 -> 35%: anchors are relatively cheap at high bitrate and
@@ -834,7 +843,7 @@ static void psy_mg_set_leaf_dist(EncodeContext* enc_ctx, uint32_t start, uint32_
 
 static bool psy_mg_eval_split(EncodeContext* enc_ctx, PictureDecisionContext* ctx, SequenceControlSet* scs, uint32_t start,
                               uint32_t len, uint32_t depth, PsyMgNodeMetrics* m) {
-    if (len < PSY_MG_MIN_SPLIT_LEN || start + len > enc_ctx->pre_assignment_buffer_count) {
+    if (len < psy_mg_min_split_len(scs) || start + len > enc_ctx->pre_assignment_buffer_count) {
         return false;
     }
     const uint32_t far_idx = start + len - 2; // end-1: the deepest non-base frame
