@@ -1017,6 +1017,7 @@ typedef struct PictureParentControlSet {
     bool        do_tf;
     FrameHeader frm_hdr;
     uint16_t*   altref_buffer_highbd[3];
+    struct TfChromaGrid* tf_chroma_grids;
     uint8_t     pic_obmc_level;
 
     bool is_pcs_sb_params;

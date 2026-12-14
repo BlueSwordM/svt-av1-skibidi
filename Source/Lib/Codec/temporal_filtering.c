@@ -150,56 +150,45 @@ void save_YUV_to_file_highbd(char* filename, uint16_t* y_buffer, uint16_t* buffe
 }
 #endif
 
-static void derive_tf_32x32_block_split_flag(MeContext* me_ctx) {
-    int      subblock_errors[4];
-    uint32_t idx_32x32   = me_ctx->idx_32x32;
-    int      block_error = (int)me_ctx->tf_32x32_block_error[idx_32x32];
+typedef struct {
+    int16_t  x, y;
+    uint64_t error;
+} TfParentCost;
 
-    // `block_error` is initialized as INT_MAX and will be overwritten after
-    // motion search with reference frame, therefore INT_MAX can ONLY be accessed
-    // by to-filter frame.
-    if (block_error == INT_MAX) {
-        me_ctx->tf_32x32_block_split_flag[idx_32x32] = 0;
-        memset(&me_ctx->tf_16x16_block_split_flag[idx_32x32][0],
-               0,
-               sizeof(me_ctx->tf_16x16_block_split_flag[idx_32x32][0]) * 4);
+typedef struct {
+    TfParentCost mv32_on_16;
+    TfParentCost mv16_on_8;
+    TfParentCost mv32_on_8;
+} TfSplitCosts;
+
+static void derive_tf_32x32_block_split_flag(MeContext* me_ctx, const TfSplitCosts costs[4]) {
+    const uint32_t idx = me_ctx->idx_32x32;
+    if (me_ctx->tf_32x32_block_error[idx] == INT_MAX) {
+        me_ctx->tf_32x32_block_split_flag[idx] = 0;
+        memset(me_ctx->tf_16x16_block_split_flag[idx], 0, sizeof(me_ctx->tf_16x16_block_split_flag[idx]));
         return;
     }
 
-    int min_subblock_error = INT_MAX;
-    int max_subblock_error = INT_MIN;
-    int sum_subblock_error = 0;
+    uint64_t parent_error = 0;
+    uint64_t split_error  = 0;
     for (int i = 0; i < 4; ++i) {
-        subblock_errors[i] = (int)me_ctx->tf_16x16_block_error[idx_32x32 * 4 + i];
-
+        const uint32_t child = idx * 4 + i;
+        bool           split = false;
         if (me_ctx->tf_ctrls.enable_8x8_pred) {
-            // check 8x8
-            int error_8x8 = 0;
-            for (int idx_8x8 = 0; idx_8x8 < 4; ++idx_8x8) {
-                error_8x8 += (int)me_ctx->tf_8x8_block_error[idx_32x32 * 16 + 4 * i + idx_8x8];
+            uint64_t error = 0;
+            for (int j = 0; j < 4; ++j) {
+                error += me_ctx->tf_8x8_block_error[child * 4 + j];
             }
-
-            // Determine if 16x16 should be split into 8x8
-            if (subblock_errors[i] * 8 < error_8x8 * 16) { // No split.
-                me_ctx->tf_16x16_block_split_flag[idx_32x32][i] = 0;
-            } else { // Do split.
-                me_ctx->tf_16x16_block_split_flag[idx_32x32][i] = 1;
-                me_ctx->tf_16x16_block_error[idx_32x32 * 4 + i] = error_8x8;
-                subblock_errors[i]                              = error_8x8;
+            split = costs[i].mv16_on_8.error >= 2 * error;
+            if (split) {
+                me_ctx->tf_16x16_block_error[child] = error;
             }
-        } else {
-            me_ctx->tf_16x16_block_split_flag[idx_32x32][i] = 0;
         }
-
-        sum_subblock_error += subblock_errors[i];
-        min_subblock_error = AOMMIN(min_subblock_error, subblock_errors[i]);
-        max_subblock_error = AOMMAX(max_subblock_error, subblock_errors[i]);
+        me_ctx->tf_16x16_block_split_flag[idx][i] = split;
+        parent_error += split ? costs[i].mv32_on_8.error : costs[i].mv32_on_16.error;
+        split_error += me_ctx->tf_16x16_block_error[child];
     }
-    if (block_error * 14 < sum_subblock_error * 16) { // No split.
-        me_ctx->tf_32x32_block_split_flag[idx_32x32] = 0;
-    } else { // Do split.
-        me_ctx->tf_32x32_block_split_flag[idx_32x32] = 1;
-    }
+    me_ctx->tf_32x32_block_split_flag[idx] = parent_error * 7 >= split_error * 8;
 }
 
 // Create and initialize all necessary ME context structures
@@ -588,25 +577,38 @@ int32_t svt_aom_noise_log1p_fp16(int32_t noise_level_fp16) {
     }
 }
 
-// Calculate decay factor for temporal filtering
-static inline void svt_av1_calculate_decay_factor(uint32_t* tf_decay_factor_fp16, int32_t* n_decay_fp10,
+// decay_control * (0.7 + log1p(noise_level)), in fp10.
+int32_t svt_aom_tf_n_decay_fp10(int32_t decay_control, int32_t noise_log1p_fp16) {
+    const int32_t const_0dot7_fp16 = 45875; //0.7
+    // An unreliable noise estimate (-1) gives log1p = INT32_MIN (-inf), which
+    // would overflow here. Real estimates are never negative, so treat it as
+    // no noise, like vmaf_get_noise_gate() does.
+    return (decay_control * (const_0dot7_fp16 + AOMMAX(noise_log1p_fp16, 0))) / ((int32_t)1 << 6);
+}
+
+static inline void svt_av1_calculate_decay_factor(uint32_t* tf_decay_factor_fp16, int32_t luma_decay_fp10,
                                                   uint32_t q_decay_fp8, int decay_control_cu, int decay_control_cv,
-                                                  const int32_t  const_0dot7_fp16,
                                                   const int32_t* noise_levels_log1p_fp16, const uint8_t shift_factor,
                                                   uint8_t tf_chroma) {
-    *(tf_decay_factor_fp16 +
-      PLANE_Y) = (uint32_t)((((((int64_t)*n_decay_fp10) * ((int64_t)*n_decay_fp10))) * q_decay_fp8) >> shift_factor);
-
-    if (tf_chroma) {
-        *n_decay_fp10 = (decay_control_cu * (const_0dot7_fp16 + noise_levels_log1p_fp16[PLANE_U])) / ((int32_t)1 << 6);
-        *(tf_decay_factor_fp16 +
-          PLANE_U)    = (uint32_t)((((((int64_t)*n_decay_fp10) * ((int64_t)*n_decay_fp10))) * q_decay_fp8) >>
-                                shift_factor);
-        *n_decay_fp10 = (decay_control_cv * (const_0dot7_fp16 + noise_levels_log1p_fp16[PLANE_V])) / ((int32_t)1 << 6);
-        *(tf_decay_factor_fp16 +
-          PLANE_V)    = (uint32_t)((((((int64_t)*n_decay_fp10) * ((int64_t)*n_decay_fp10))) * q_decay_fp8) >>
-                                shift_factor);
+    const int plane_count = tf_chroma ? MAX_PLANES : 1;
+    for (int plane = 0; plane < plane_count; ++plane) {
+        int64_t decay = luma_decay_fp10;
+        if (plane != PLANE_Y) {
+            const int control = plane == PLANE_U ? decay_control_cu : decay_control_cv;
+            decay             = svt_aom_tf_n_decay_fp10(control, noise_levels_log1p_fp16[plane]);
+        }
+        tf_decay_factor_fp16[plane] = (uint32_t)((decay * decay * q_decay_fp8) >> shift_factor);
     }
+}
+
+static bool tf_is_mostly_static(const uint8_t* src, int src_stride, const uint8_t* ref, int ref_stride) {
+    int matches = 0;
+    for (int y = 0; y < TF_BH; y += 8) {
+        for (int x = 0; x < TF_BW; ++x) {
+            matches += src[y * src_stride + x] == ref[y * ref_stride + x];
+        }
+    }
+    return matches >= (TF_BW * TF_BH / 8) * 5 / 8;
 }
 
 // calculate TF shift based on 64x64 block error
@@ -1531,6 +1533,41 @@ static void svt_check_position(TF_SUBPEL_SEARCH_PARAMS* tf_sp_param, PicturePare
     }
 }
 
+static inline int tf_sigma_q8(int noise_log1p_fp16) {
+    const int log_q8 = AOMMIN(384, AOMMAX(noise_log1p_fp16, 0) >> 8);
+    return (log_q8 << 9) / (512 - log_q8);
+}
+
+static bool tf_zero_motion_texture_matches(const TF_SUBPEL_SEARCH_PARAMS* sp, EbByte* src, uint16_t** src16,
+                                           int src_stride, EbByte* pred, uint16_t** pred16, int pred_stride,
+                                           int noise_log1p_fp16) {
+    const int  size   = sp->bsize;
+    const bool hbd    = sp->is_highbd;
+    int64_t    dot    = 0;
+    int64_t    energy = 0;
+    for (int y = 0; y < size - 2; y += 2) {
+        const int row = sp->local_origin_y + y;
+        const int a   = row * src_stride + sp->local_origin_x;
+        const int b   = row * pred_stride + sp->local_origin_x;
+        for (int x = 0; x < size - 2; x += 2) {
+            const int i  = a + x;
+            const int j  = b + x;
+            const int s  = hbd ? src16[PLANE_Y][i] : src[PLANE_Y][i];
+            const int p  = hbd ? pred16[PLANE_Y][j] : pred[PLANE_Y][j];
+            const int sx = (hbd ? src16[PLANE_Y][i + 2] : src[PLANE_Y][i + 2]) - s;
+            const int px = (hbd ? pred16[PLANE_Y][j + 2] : pred[PLANE_Y][j + 2]) - p;
+            const int sy = (hbd ? src16[PLANE_Y][i + 2 * src_stride] : src[PLANE_Y][i + 2 * src_stride]) - s;
+            const int py = (hbd ? pred16[PLANE_Y][j + 2 * pred_stride] : pred[PLANE_Y][j + 2 * pred_stride]) - p;
+            dot += sx * px + sy * py;
+            energy += sx * sx + sy * sy + px * px + py * py;
+        }
+    }
+    const int     sigma_q8     = tf_sigma_q8(noise_log1p_fp16);
+    const int     count        = (size / 2 - 1) * (size / 2 - 1);
+    const int64_t noise_energy = ((int64_t)sigma_q8 * sigma_q8 * count) >> (hbd ? 9 : 13);
+    return 8 * AOMMAX(dot, 0) + noise_energy >= energy;
+}
+
 /*
  * Perform subpel search for a given block.  The starting MV is passed as
  * (best_mv_x, best_mv_y).  The starting point will always be searched, so the
@@ -1540,7 +1577,9 @@ static void tf_subpel_search(TF_SUBPEL_SEARCH_PARAMS* tf_sp_param, PictureParent
                              BlkStruct* blk_ptr, EbPictureBufferDesc* pic_ptr_ref, EbPictureBufferDesc* prediction_ptr,
                              EbByte* pred, uint16_t** pred_16bit, uint32_t* stride_pred, EbByte* src,
                              uint16_t** src_16bit, uint32_t* stride_src, uint64_t* best_dist, int16_t* best_mv_x,
-                             int16_t* best_mv_y) {
+                             int16_t* best_mv_y, TfParentCost* parent, TfParentCost* ancestor) {
+    const uint32_t bs = tf_sp_param->bsize;
+    const bool check_zero = bs >= 32 && (*best_mv_x || *best_mv_y);
     // Check centre position
     tf_sp_param->subpel_pel_mode = pcs->tf_ctrls.half_pel_mode;
     tf_sp_param->mv_x            = *best_mv_x;
@@ -1658,6 +1697,69 @@ static void tf_subpel_search(TF_SUBPEL_SEARCH_PARAMS* tf_sp_param, PictureParent
             }
         }
     }
+    if (check_zero && (*best_mv_x || *best_mv_y)) {
+        tf_sp_param->mv_x  = 0;
+        tf_sp_param->mv_y  = 0;
+        tf_sp_param->xd    = 0;
+        tf_sp_param->yd    = 0;
+        uint64_t zero_dist = *best_dist;
+        int16_t  zero_x = 0, zero_y = 0;
+        svt_check_position(tf_sp_param,
+                           pcs,
+                           me_ctx,
+                           blk_ptr,
+                           pic_ptr_ref,
+                           prediction_ptr,
+                           pred,
+                           pred_16bit,
+                           stride_pred,
+                           src,
+                           src_16bit,
+                           stride_src,
+                           &zero_dist,
+                           &zero_x,
+                           &zero_y);
+        if (zero_dist * 2 < *best_dist && zero_dist <= 30 * bs * bs &&
+            tf_zero_motion_texture_matches(
+                tf_sp_param, src, src_16bit, stride_src[PLANE_Y], pred, pred_16bit, stride_pred[PLANE_Y],
+                pcs->noise_levels_log1p_fp16[PLANE_Y])) {
+            *best_dist = zero_dist;
+            *best_mv_x = 0;
+            *best_mv_y = 0;
+        }
+    }
+    TfParentCost* candidates[] = {parent, ancestor};
+    for (int i = 0; i < 2 && candidates[i]; ++i) {
+        TfParentCost* cost  = candidates[i];
+        uint64_t      error = *best_dist;
+        if (cost->x != *best_mv_x || cost->y != *best_mv_y) {
+            tf_sp_param->mv_x = cost->x;
+            tf_sp_param->mv_y = cost->y;
+            tf_sp_param->xd = tf_sp_param->yd = 0;
+            error                             = INT_MAX;
+            int16_t x = cost->x, y = cost->y;
+            svt_check_position(tf_sp_param,
+                               pcs,
+                               me_ctx,
+                               blk_ptr,
+                               pic_ptr_ref,
+                               prediction_ptr,
+                               pred,
+                               pred_16bit,
+                               stride_pred,
+                               src,
+                               src_16bit,
+                               stride_src,
+                               &error,
+                               &x,
+                               &y);
+        }
+        cost->error += error;
+        if (cost == parent && ancestor && ancestor->x == cost->x && ancestor->y == cost->y) {
+            ancestor->error += error;
+            break;
+        }
+    }
 }
 
 static void tf_64x64_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_ctx, PictureParentControlSet* pcs_ref,
@@ -1767,13 +1869,16 @@ static void tf_64x64_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_
                      stride_src,
                      &me_ctx->tf_64x64_block_error,
                      &me_ctx->tf_64x64_mv_x,
-                     &me_ctx->tf_64x64_mv_y);
+                     &me_ctx->tf_64x64_mv_y,
+                     NULL,
+                     NULL);
 }
 
 static void tf_32x32_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_ctx, PictureParentControlSet* pcs_ref,
                                     EbPictureBufferDesc* pic_ptr_ref, EbByte* pred, uint16_t** pred_16bit,
                                     uint32_t* stride_pred, EbByte* src, uint16_t** src_16bit, uint32_t* stride_src,
-                                    uint32_t sb_origin_x, uint32_t sb_origin_y, uint32_t ss_x, int encoder_bit_depth) {
+                                    uint32_t sb_origin_x, uint32_t sb_origin_y, uint32_t ss_x, int encoder_bit_depth,
+                                    TfParentCost* parent) {
     InterpFilters interp_filters;
     if (me_ctx->tf_ctrls.use_2tap) {
         interp_filters = av1_make_interp_filters(BILINEAR, BILINEAR);
@@ -1877,13 +1982,16 @@ static void tf_32x32_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_
                      stride_src,
                      &me_ctx->tf_32x32_block_error[me_ctx->idx_32x32],
                      &me_ctx->tf_32x32_mv_x[idx_32x32],
-                     &me_ctx->tf_32x32_mv_y[idx_32x32]);
+                     &me_ctx->tf_32x32_mv_y[idx_32x32],
+                     parent,
+                     NULL);
 }
 
 static void tf_16x16_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_ctx, PictureParentControlSet* pcs_ref,
                                     EbPictureBufferDesc* pic_ptr_ref, EbByte* pred, uint16_t** pred_16bit,
                                     uint32_t* stride_pred, EbByte* src, uint16_t** src_16bit, uint32_t* stride_src,
-                                    uint32_t sb_origin_x, uint32_t sb_origin_y, uint32_t ss_x, int encoder_bit_depth) {
+                                    uint32_t sb_origin_x, uint32_t sb_origin_y, uint32_t ss_x, int encoder_bit_depth,
+                                    TfSplitCosts costs[4]) {
     InterpFilters interp_filters = av1_make_interp_filters(EIGHTTAP_REGULAR, EIGHTTAP_REGULAR);
 
     bool is_highbd = (SVT_EFFECTIVE_BIT_DEPTH(encoder_bit_depth) == 8) ? (uint8_t)false : (uint8_t)true;
@@ -1971,6 +2079,9 @@ static void tf_16x16_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_
         me_ctx->tf_16x16_mv_x[idx_32x32 * 4 + idx_16x16] = (_MVXT(me_ctx->p_best_mv16x16[mv_index])) * 8;
         me_ctx->tf_16x16_mv_y[idx_32x32 * 4 + idx_16x16] = (_MVYT(me_ctx->p_best_mv16x16[mv_index])) * 8;
 
+        costs[idx_16x16].mv32_on_16 = (TfParentCost){
+            me_ctx->tf_32x32_mv_x[idx_32x32], me_ctx->tf_32x32_mv_y[idx_32x32], 0};
+
         // Perform subpel search for the block
         tf_subpel_search(&tf_sp_param,
                          pcs,
@@ -1986,14 +2097,17 @@ static void tf_16x16_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_
                          stride_src,
                          &me_ctx->tf_16x16_block_error[idx_32x32 * 4 + idx_16x16],
                          &me_ctx->tf_16x16_mv_x[idx_32x32 * 4 + idx_16x16],
-                         &me_ctx->tf_16x16_mv_y[idx_32x32 * 4 + idx_16x16]);
+                         &me_ctx->tf_16x16_mv_y[idx_32x32 * 4 + idx_16x16],
+                         &costs[idx_16x16].mv32_on_16,
+                         NULL);
     }
 }
 
 static void tf_8x8_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_ctx, PictureParentControlSet* pcs_ref,
                                   EbPictureBufferDesc* pic_ptr_ref, EbByte* pred, uint16_t** pred_16bit,
                                   uint32_t* stride_pred, EbByte* src, uint16_t** src_16bit, uint32_t* stride_src,
-                                  uint32_t sb_origin_x, uint32_t sb_origin_y, uint32_t ss_x, int encoder_bit_depth) {
+                                  uint32_t sb_origin_x, uint32_t sb_origin_y, uint32_t ss_x, int encoder_bit_depth,
+                                  TfSplitCosts costs[4]) {
     InterpFilters interp_filters = av1_make_interp_filters(EIGHTTAP_REGULAR, EIGHTTAP_REGULAR);
 
     bool is_highbd = (SVT_EFFECTIVE_BIT_DEPTH(encoder_bit_depth) == 8) ? (uint8_t)false : (uint8_t)true;
@@ -2045,6 +2159,10 @@ static void tf_8x8_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_ct
     uint32_t bsize     = 8;
     uint32_t idx_32x32 = me_ctx->idx_32x32;
     for (uint32_t idx_16x16 = 0; idx_16x16 < 4; idx_16x16++) {
+        const uint32_t child       = idx_32x32 * 4 + idx_16x16;
+        costs[idx_16x16].mv16_on_8 = (TfParentCost){me_ctx->tf_16x16_mv_x[child], me_ctx->tf_16x16_mv_y[child], 0};
+        costs[idx_16x16].mv32_on_8 = (TfParentCost){
+            me_ctx->tf_32x32_mv_x[idx_32x32], me_ctx->tf_32x32_mv_y[idx_32x32], 0};
         for (uint32_t idx_8x8 = 0; idx_8x8 < 4; idx_8x8++) {
             uint32_t pu_index = idx_32x32_to_idx_8x8[idx_32x32][idx_16x16][idx_8x8];
 
@@ -2097,7 +2215,9 @@ static void tf_8x8_sub_pel_search(PictureParentControlSet* pcs, MeContext* me_ct
                              stride_src,
                              &me_ctx->tf_8x8_block_error[idx_32x32 * 16 + 4 * idx_16x16 + idx_8x8],
                              &me_ctx->tf_8x8_mv_x[idx_32x32 * 16 + 4 * idx_16x16 + idx_8x8],
-                             &me_ctx->tf_8x8_mv_y[idx_32x32 * 16 + 4 * idx_16x16 + idx_8x8]);
+                             &me_ctx->tf_8x8_mv_y[idx_32x32 * 16 + 4 * idx_16x16 + idx_8x8],
+                             &costs[idx_16x16].mv16_on_8,
+                             &costs[idx_16x16].mv32_on_8);
         }
     }
 }
@@ -2426,6 +2546,595 @@ static void tf_32x32_inter_prediction(PictureParentControlSet* pcs, MeContext* m
     }
 }
 
+static inline int tf_tapered_luma_q11(int bias, int scale, int limit) {
+    const int mag        = abs(bias);
+    const int threshold  = 3 * scale * (1 << 10);
+    const int correction = AOMMIN(mag, AOMMAX(mag - threshold, 0) * 5 / 4);
+    const int amount     = AOMMIN(correction, limit << 11);
+    return bias < 0 ? -amount : amount;
+}
+
+static bool tf_refit_luma(const uint8_t* src, const uint16_t* src_hbd, int stride, const uint8_t* pred,
+                          const uint16_t* pred_hbd, int bx, int by, int offset, int tolerance, int sums[4],
+                          int* residual_energy) {
+    int residual = 0;
+    int total = 0;
+    for (int q = 0; q < 4; ++q) {
+        const int x   = bx + (q & 1) * 8;
+        const int y   = by + (q >> 1) * 8;
+        int       sum = 0, count = 0;
+        for (int i = 0; i < 8; ++i) {
+            const int k   = (y + i) * TF_BW + x;
+            const int pos = (y + i) * stride + x;
+            for (int j = 0; j < 8; ++j) {
+                const int diff = src_hbd ? pred_hbd[k + j] - src_hbd[pos + j] : pred[k + j] - src[pos + j];
+                const int keep = abs(diff - offset) <= tolerance;
+                sum += keep * diff;
+                count += keep;
+                residual += keep * (diff - offset) * (diff - offset);
+            }
+        }
+        if (count < 48) {
+            return false;
+        }
+        total += count;
+        sums[q] = (sum * 64 + (sum < 0 ? -count : count) / 2) / count;
+    }
+    *residual_energy = residual;
+    return total >= 224;
+}
+
+typedef struct {
+    int  mean, dx, dy;
+    int  matches, peak, offset;
+    bool refit;
+} TfLumaFit;
+
+static int tf_luma_limit(const uint8_t* src, const uint16_t* src_hbd, int stride, const uint8_t* pred,
+                         const uint16_t* pred_hbd, int bx, int by, const TfLumaFit* fit, int scale) {
+    const int base_limit = 24 * scale;
+    const int max_limit  = 64 * scale;
+    const int unit       = 16 * 16 * scale * scale;
+    const int low        = 3 * 3 * unit;
+    const int high       = 5 * 5 * unit;
+    int       sse        = 0;
+    for (int y = 0; y < 16; ++y) {
+        const int row = fit->mean + (2 * y - 15) * fit->dy;
+        const int k   = (by + y) * TF_BW + bx;
+        const int pos = (by + y) * stride + bx;
+        for (int x = 0; x < 16; ++x) {
+            const int diff = src_hbd ? pred_hbd[k + x] - src_hbd[pos + x] : pred[k + x] - src[pos + x];
+            const int bias = ROUND_POWER_OF_TWO_SIGNED(row + (2 * x - 15) * fit->dx, 11);
+            const int err  = AOMMIN(abs(diff - bias), base_limit);
+            sse += err * err;
+        }
+        if (sse >= high) {
+            return base_limit;
+        }
+    }
+    return base_limit + (max_limit - base_limit) * (high - AOMMAX(sse, low)) / (high - low);
+}
+
+static void tf_match_luma(const uint8_t* src, const uint16_t* src_hbd, int stride, uint8_t* pred, uint16_t* pred_hbd,
+                          TfChromaGrid* saved, bool keyframe) {
+    const int scale = src_hbd ? 4 : 1;
+
+    const int tolerance = 12 * scale;
+    int       grid[10][10];
+    bool      missing         = false;
+    int       fitted          = 0;
+    uint64_t  cell_energy = 0;
+    uint64_t  residual_energy = 0;
+    bool      refitted        = false;
+    TfLumaFit fits[TF_BH / 16][TF_BW / 16];
+    int       signal = 0;
+    uint64_t  energy = 0;
+    for (int by = 0; by < TF_BH; by += 16) {
+        for (int bx = 0; bx < TF_BW; bx += 16) {
+            int sums[4] = {0};
+            int matches = 0;
+            int peak    = 0;
+            int sse     = 0;
+            for (int q = 0; q < 4; ++q) {
+                const int x = bx + (q & 1) * 8;
+                const int y = by + (q >> 1) * 8;
+                for (int i = 0; i < 8; ++i) {
+                    const int k   = (y + i) * TF_BW + x;
+                    const int pos = (y + i) * stride + x;
+                    for (int j = 0; j < 8; ++j) {
+                        const int diff = src_hbd ? pred_hbd[k + j] - src_hbd[pos + j] : pred[k + j] - src[pos + j];
+                        sums[q] += diff;
+                        matches += diff == 0;
+                        peak = AOMMAX(peak, abs(diff));
+                        sse += diff * diff;
+                    }
+                }
+            }
+
+            energy += sse;
+            for (int q = 0; q < 4; ++q) {
+                cell_energy += (int64_t)sums[q] * sums[q];
+            }
+            TfLumaFit* fit = &fits[by / 16][bx / 16];
+            const int  total = sums[0] + sums[1] + sums[2] + sums[3];
+            fit->offset      = ROUND_POWER_OF_TWO_SIGNED(total, 8);
+            fit->refit     = matches < 128 && peak > tolerance + abs(fit->offset);
+            int residual;
+            if (fit->refit &&
+                !tf_refit_luma(src, src_hbd, stride, pred, pred_hbd, bx, by, fit->offset, tolerance, sums, &residual)) {
+                missing = true;
+                *fit = (TfLumaFit){0};
+                continue;
+            }
+            refitted |= fit->refit;
+            if (!fit->refit) {
+                residual = sse - fit->offset * (2 * total - 256 * fit->offset);
+            }
+            residual_energy += residual;
+            fit->mean    = 8 * (sums[0] + sums[1] + sums[2] + sums[3]);
+            fit->dx      = sums[1] + sums[3] - sums[0] - sums[2];
+            fit->dy      = sums[2] + sums[3] - sums[0] - sums[1];
+            for (int q = 0; q < 4; ++q) {
+                grid[1 + by / 8 + q / 2][1 + bx / 8 + q % 2] = sums[q];
+            }
+            fit->matches = matches;
+            fit->peak    = peak;
+            fitted += matches < 128;
+            signal += abs(fit->mean) / 8;
+        }
+    }
+
+    const bool coherent = (uint64_t)signal * signal > energy * (BLK_PELS / 4);
+    const int  unit     = BLK_PELS * scale;
+    const int  regions     = BLK_PELS / (16 * 16);
+    const bool supported   = fitted == regions;
+    const bool partial     = keyframe && missing && fitted >= regions / 2;
+    const int  samples     = partial ? fitted * 256 * scale * scale : unit * scale;
+    const int  cutoff      = (partial ? 12 : 9) * samples;
+    const int  confidence  = refitted && signal > unit / 2 && residual_energy < (uint64_t)cutoff
+          ? AOMMIN(256, (cutoff - (int)residual_energy) * 256 / (cutoff - 4 * samples))
+          : 0;
+    int        blend      = coherent ? CLIP3(0, 256, (signal - 3 * unit / 2) * 128 / unit) : 0;
+    bool interpolate = (blend || confidence) && supported && 64 * energy > cell_energy + 64 * BLK_PELS * scale * scale;
+    if (interpolate) {
+        int jump = 0;
+        for (int y = 1; y <= 8; ++y) {
+            for (int x = 1; x < 8; ++x) {
+                jump = AOMMAX(jump, abs(grid[y][x + 1] - grid[y][x]));
+                jump = AOMMAX(jump, abs(grid[x + 1][y] - grid[x][y]));
+            }
+        }
+        interpolate = jump <= 64 * tolerance;
+    }
+    int attenuation = 0;
+    if ((interpolate || partial) && confidence) {
+        const int target = CLIP3(0, 256, (signal - unit / 2) * 256 / unit);
+        blend += ((target - blend) * confidence + 128) >> 8;
+        attenuation = interpolate ? (confidence * target + 128) >> 8 : 0;
+    }
+    if (interpolate) {
+        for (int y = 1; y <= 8; y++) {
+            grid[y][0] = 2 * grid[y][1] - grid[y][2];
+            grid[y][9] = 2 * grid[y][8] - grid[y][7];
+        }
+        for (int x = 0; x <= 9; x++) {
+            grid[0][x] = 2 * grid[1][x] - grid[2][x];
+            grid[9][x] = 2 * grid[8][x] - grid[7][x];
+        }
+        if (saved && (blend == 256 || attenuation)) {
+            saved->state = TF_CHROMA_MATCH;
+            for (int y = 0; y < 8; y++) {
+                for (int x = 0; x < 8; x++) {
+                    saved->bias[8 * y + x] = ROUND_POWER_OF_TWO_SIGNED(grid[y + 1][x + 1] * blend, 10);
+                }
+            }
+        }
+    }
+    for (int by = 0; by < TF_BH; by += 16) {
+        for (int bx = 0; bx < TF_BW; bx += 16) {
+            const TfLumaFit* fit    = &fits[by / 16][bx / 16];
+            const int        mean   = fit->mean;
+            const int        dx     = fit->dx;
+            const int        dy     = fit->dy;
+            const int        span   = 15 * abs(dx);
+            const bool       sparse = fit->matches >= 128 ||
+                (coherent && fit->matches >= 16 && abs(mean) >= 3 * scale * 1024 &&
+                 fit->peak <= 2 * (abs(mean) >> 11));
+            if (sparse && saved) {
+                saved->state = TF_CHROMA_SKIP;
+            }
+            const int weight = sparse ? 0 : blend;
+            const int bound  = abs(mean) + span + 15 * abs(dy);
+            int       limit  = 24 * scale;
+            if (!sparse && bound > (limit << 11)) {
+                limit = tf_luma_limit(src, src_hbd, stride, pred, pred_hbd, bx, by, fit, scale);
+            }
+            if (weight ? bound < 1024 : tf_tapered_luma_q11(bound, scale, limit) < 1024) {
+                continue;
+            }
+            for (int y = 0; y < 16; ++y) {
+                const int row = mean + (2 * y - 15) * dy;
+                if (!weight && !sparse && tf_tapered_luma_q11(abs(row) + span, scale, limit) < 1024) {
+                    continue;
+                }
+                int col[4];
+                if (weight && interpolate) {
+                    const int gy = (by + y + 4) >> 3;
+                    const int wy = (2 * y + 9) & 15;
+                    for (int j = 0; j < 4; j++) {
+                        col[j] = (16 - wy) * grid[gy][bx / 8 + j] + wy * grid[gy + 1][bx / 8 + j];
+                    }
+                }
+                for (int x = 0; x < 16; ++x) {
+                    const int k      = (by + y) * TF_BW + bx + x;
+                    const int pos    = (by + y) * stride + bx + x;
+                    const int center = src_hbd ? src_hbd[pos] : src[pos];
+                    const int sample = src_hbd ? pred_hbd[k] : pred[k];
+                    int       bias   = row + (2 * x - 15) * dx;
+                    if (weight && interpolate) {
+                        const int taper = AOMMAX(abs(2 * x - 15), abs(2 * y - 15)) - 7;
+                        if (taper > 0) {
+                            const int gx      = (x + 4) >> 3;
+                            const int wx      = (2 * x + 9) & 15;
+                            const int interp  = ROUND_POWER_OF_TWO_SIGNED((16 - wx) * col[gx] + wx * col[gx + 1], 3);
+                            const int diff    = interp - bias;
+                            const int support = CLIP3(0, 8, 16 - (abs(diff) >> (src_hbd ? 10 : 8)));
+                            bias += diff * taper * support / 64;
+                        }
+                    }
+                    const int offset = ROUND_POWER_OF_TWO_SIGNED(bias, 11);
+                    int       adjusted;
+                    if ((fit->refit && abs(sample - center - fit->offset) > tolerance) ||
+                        (limit > 24 * scale && abs(sample - center - offset) > tolerance)) {
+                        adjusted = center;
+                    } else if (weight == 256) {
+                        const int delta = CLIP3(-limit, limit, offset);
+                        adjusted        = CLIP3(0, src_hbd ? 1023 : 255, sample - delta);
+                    } else {
+                        const int diff  = (sample - center) * (1 << 11);
+                        const int taper = tf_tapered_luma_q11(sparse ? diff : bias, scale, limit);
+                        const int safe  = CLIP3(AOMMIN(0, diff), AOMMAX(0, diff), taper);
+                        int       delta;
+                        if (weight) {
+                            const int full = CLIP3(-(limit << 11), limit << 11, bias);
+                            delta = ROUND_POWER_OF_TWO_SIGNED((256 - weight) * safe + weight * full, 19);
+                        } else {
+                            delta = ROUND_POWER_OF_TWO_SIGNED(safe, 11);
+                        }
+                        adjusted = CLIP3(0, src_hbd ? 1023 : 255, sample - delta);
+                    }
+                    if (attenuation && !sparse) {
+                        const int d = adjusted - center;
+                        if (abs(d) > 3 * scale) {
+                            const int excess = AOMMIN(4 * scale, abs(d) - 3 * scale);
+                            adjusted -= ROUND_POWER_OF_TWO_SIGNED(d * attenuation * excess, src_hbd ? 12 : 10);
+                        }
+                    }
+                    if (src_hbd) {
+                        pred_hbd[k] = (uint16_t)adjusted;
+                    } else {
+                        pred[k] = (uint8_t)adjusted;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void svt_aom_tf_match_luma(const uint8_t* src, const uint16_t* src_hbd, int stride, uint8_t* pred, uint16_t* pred_hbd) {
+    tf_match_luma(src, src_hbd, stride, pred, pred_hbd, NULL, false);
+}
+
+void svt_aom_tf_match_chroma(const uint8_t* src, const uint16_t* src_hbd, int stride, uint8_t* pred, uint16_t* pred_hbd,
+                             int subsampling, TfChromaGrid* saved) {
+    assert(subsampling == 0 || subsampling == 1);
+    const int log_side  = 3 - subsampling;
+    const int side      = 1 << log_side;
+    const int width     = TF_BW >> subsampling;
+    const int scale     = src_hbd ? 4 : 1;
+    const int tolerance = 12 * scale;
+    const int unit      = width * width * scale;
+
+    enum { cells = TF_BW / 8 };
+
+    int      grid[cells + 2][cells + 2];
+    int      signal = 0, peak = 0, jump = 0;
+    uint64_t energy = 0;
+    for (int by = 1; by <= cells; ++by) {
+        for (int bx = 1; bx <= cells; ++bx) {
+            int sum = 0, sse = 0;
+            for (int i = 0; i < side; ++i) {
+                const int y   = (by - 1) * side + i;
+                const int pos = y * stride + (bx - 1) * side;
+                const int k   = y * width + (bx - 1) * side;
+                for (int j = 0; j < side; ++j) {
+                    const int diff = src_hbd ? pred_hbd[k + j] - src_hbd[pos + j] : pred[k + j] - src[pos + j];
+                    sum += diff;
+                    sse += diff * diff;
+                }
+            }
+            signal += abs(sum);
+            energy += sse;
+            peak = AOMMAX(peak, abs(sum));
+            if (bx > 1) {
+                jump = AOMMAX(jump, abs(sum - grid[by][bx - 1]));
+            }
+            if (by > 1) {
+                jump = AOMMAX(jump, abs(sum - grid[by - 1][bx]));
+            }
+            grid[by][bx] = sum;
+        }
+    }
+
+    const int  cell_limit = tolerance * side * side;
+    const bool smooth     = signal > unit && (uint64_t)signal * signal > energy * (width * width / 4) &&
+        jump <= 2 * cell_limit;
+    if (saved) {
+        saved->state = smooth ? TF_CHROMA_MATCH : (peak <= cell_limit ? TF_CHROMA_NEUTRAL : TF_CHROMA_SKIP);
+    }
+    if (!smooth && peak <= cell_limit) {
+        return;
+    }
+    const int weight = smooth ? AOMMIN(256, (signal - unit) * 128 / unit) : 0;
+
+    for (int y = 1; y <= cells; ++y) {
+        for (int x = 1; x <= cells; ++x) {
+            grid[y][x] = ROUND_POWER_OF_TWO_SIGNED(grid[y][x] * weight, 2 * log_side);
+        }
+        if (saved && smooth) {
+            for (int x = 1; x <= cells; ++x) {
+                saved->bias[(y - 1) * cells + x - 1] = (int16_t)ROUND_POWER_OF_TWO_SIGNED(grid[y][x], 4);
+            }
+        }
+        grid[y][0]         = 2 * grid[y][1] - grid[y][2];
+        grid[y][cells + 1] = 2 * grid[y][cells] - grid[y][cells - 1];
+    }
+    for (int x = 0; x <= cells + 1; ++x) {
+        grid[0][x]         = 2 * grid[1][x] - grid[2][x];
+        grid[cells + 1][x] = 2 * grid[cells][x] - grid[cells - 1][x];
+    }
+
+    for (int y = 0; y < width; ++y) {
+        const int gy = (y + side / 2) >> log_side;
+        const int wy = (2 * y + side + 1) & (2 * side - 1);
+        int       row[cells + 2];
+        for (int x = 0; x <= cells + 1; ++x) {
+            row[x] = (2 * side - wy) * grid[gy][x] + wy * grid[gy + 1][x];
+        }
+        for (int x = 0; x < width; ++x) {
+            const int gx       = (x + side / 2) >> log_side;
+            const int wx       = (2 * x + side + 1) & (2 * side - 1);
+            const int bias     = (2 * side - wx) * row[gx] + wx * row[gx + 1];
+            const int offset   = ROUND_POWER_OF_TWO_SIGNED(bias, 8 + 2 * (log_side + 1));
+            const int pos      = y * stride + x;
+            const int k        = y * width + x;
+            const int center   = src_hbd ? src_hbd[pos] : src[pos];
+            const int sample   = src_hbd ? pred_hbd[k] : pred[k];
+            int       adjusted = sample - CLIP3(-64 * scale, 64 * scale, offset);
+            if (sample == center || abs(adjusted - center) > tolerance) {
+                adjusted = center;
+            }
+            if (src_hbd) {
+                pred_hbd[k] = (uint16_t)CLIP3(0, 1023, adjusted);
+            } else {
+                pred[k] = (uint8_t)CLIP3(0, 255, adjusted);
+            }
+        }
+    }
+}
+
+static void tf_save_weights(TfChromaGrid* ref, TfChromaGrid* total, const uint16_t* count, int width) {
+    for (int i = 0; i < 16; ++i) {
+        const int pos    = ((i / 4) * width + i % 4) * (width / 4);
+        const int weight = count[pos];
+        ref->weight[i]   = weight - total->weight[i];
+        total->weight[i] = weight;
+    }
+}
+
+static void tf_blend_edge(const TfChromaGrid* a, const TfChromaGrid* b, int refs, int center, uint8_t* dst,
+                          uint16_t* dst_hbd, int stride, int subsampling, bool vertical, bool luma) {
+    const int side        = 8 >> subsampling;
+    const int across      = vertical ? 1 : stride;
+    const int along       = vertical ? stride : 1;
+    const int scale       = dst_hbd ? 4 : 1;
+    const int limit       = 12 * scale * 16;
+    const int cap         = 4 * scale * 16;
+    int       delta[2][8] = {{0}};
+    bool      active      = false;
+
+    for (int r = 0; r < refs; ++r) {
+        if (a[r].state == TF_CHROMA_SKIP || b[r].state == TF_CHROMA_SKIP ||
+            (a[r].state != TF_CHROMA_MATCH && b[r].state != TF_CHROMA_MATCH)) {
+            continue;
+        }
+        active = true;
+        for (int i = 0; i < 8; ++i) {
+            const int j   = vertical ? i * 8 : i;
+            const int inc = vertical ? 1 : 8;
+            const int k   = vertical ? (i / 2) * 4 : i / 2;
+            const int end = vertical ? 3 : 12;
+            const int a0  = a[r].bias[j + 7 * inc];
+            const int b0  = b[r].bias[j];
+            const int da  = 2 * a0 - a[r].bias[j + 6 * inc] - b0;
+            const int db  = 2 * b0 - b[r].bias[j + inc] - a0;
+            if (abs(a0 - b0) > limit || abs(da) > limit || abs(db) > limit) {
+                continue;
+            }
+            if (luma) {
+                if (abs(da) > 2 * scale * 16 || abs(db) > 2 * scale * 16) {
+                    continue;
+                }
+                const int shift = (da - db) / 2;
+                delta[0][i] += shift * a[r].weight[k + end];
+                delta[1][i] -= shift * b[r].weight[k];
+                continue;
+            }
+            delta[0][i] += CLIP3(-cap, cap, da) * a[r].weight[k + end];
+            delta[1][i] += CLIP3(-cap, cap, db) * b[r].weight[k];
+        }
+    }
+    if (!active) {
+        return;
+    }
+
+    for (int half = 0; half < 2; ++half) {
+        const TfChromaGrid* total = half ? b + center : a + center;
+        int*                d     = delta[half];
+        for (int i = 0; i < 8; ++i) {
+            const int edge = half ? 0 : 3;
+            const int k    = vertical ? (i / 2) * 4 + edge : edge * 4 + i / 2;
+            d[i] /= total->weight[k];
+        }
+    }
+
+    for (int i = 0; i < 8 * side; ++i) {
+        const int p    = i * along;
+        const int jump = dst_hbd ? dst_hbd[p] - dst_hbd[p - across] : dst[p] - dst[p - across];
+        if (abs(jump) > 12 * scale) {
+            continue;
+        }
+        const int cell = (i + side / 2) / side;
+        const int frac = (2 * i + side + 1) & (2 * side - 1);
+        for (int half = 0; half < 2; ++half) {
+            const int* d    = delta[half];
+            const int  diff = (2 * side - frac) * d[MAX(0, cell - 1)] + frac * d[MIN(7, cell)];
+            for (int j = 0; j < side / 2; ++j) {
+                const int add = ROUND_POWER_OF_TWO_SIGNED(diff * (side - 1 - 2 * j), 12 - 2 * subsampling);
+                const int pos = i * along + (half ? j : -1 - j) * across;
+                if (dst_hbd) {
+                    dst_hbd[pos] = (uint16_t)CLIP3(0, 1023, dst_hbd[pos] + add);
+                } else {
+                    dst[pos] = (uint8_t)CLIP3(0, 255, dst[pos] + add);
+                }
+            }
+        }
+    }
+}
+
+void svt_aom_tf_blend_chroma_edge(const TfChromaGrid* a, const TfChromaGrid* b, int refs, int center, uint8_t* dst,
+                                  uint16_t* dst_hbd, int stride, int subsampling, bool vertical) {
+    tf_blend_edge(a, b, refs, center, dst, dst_hbd, stride, subsampling, vertical, false);
+}
+
+static inline int tf_source_luma(const EbPictureBufferDesc* src, int x, int y, bool highbd) {
+    const int sample = src->y_buffer[y * src->y_stride + x];
+    return highbd ? 4 * sample + (src->y_buffer_bit_inc[y * src->y_stride_bit_inc + x] >> 6) : sample;
+}
+
+static void tf_match_key_edges(const EbPictureBufferDesc* src, EbPictureBufferDesc* pic, uint16_t* hbd, bool vertical) {
+    const int stride = pic->y_stride;
+    const int across = vertical ? 1 : stride;
+    const int along  = vertical ? stride : 1;
+    const int width  = AOMMIN(pic->width, src->width);
+    const int height = AOMMIN(pic->height, src->height);
+    const int scale  = hbd ? 4 : 1;
+    for (int edge = 16; edge + 4 <= (vertical ? width : height); edge += 16) {
+        for (int start = 0; start + 8 <= (vertical ? height : width); start += 8) {
+            const int base = edge * across + start * along;
+            int       step = 0, change = 0, count = 0;
+            unsigned  mask = 0;
+            for (int i = 0; i < 8; i++) {
+                const int p = base + i * along;
+                int       a[4], b[4];
+                for (int j = 0; j < 4; j++) {
+                    a[j] = hbd ? hbd[p - (1 + j) * across] : pic->y_buffer[p - (1 + j) * across];
+                    b[j] = hbd ? hbd[p + j * across] : pic->y_buffer[p + j * across];
+                }
+                const int gap = b[0] - a[0];
+                if (abs(gap) > 6 * scale) {
+                    continue;
+                }
+                const int x  = vertical ? edge : start + i;
+                const int y  = vertical ? start + i : edge;
+                const int dx = vertical, dy = !vertical;
+                const int orig = tf_source_luma(src, x, y, hbd != NULL) -
+                    tf_source_luma(src, x - dx, y - dy, hbd != NULL);
+                if (abs(orig) > 6 * scale || abs(gap - orig) > 6 * scale) {
+                    continue;
+                }
+                mask |= 1u << i;
+                int slope = 0;
+                for (int j = 1; j < 4; j++) {
+                    slope = AOMMAX(slope, abs(a[j] - a[j - 1]));
+                    slope = AOMMAX(slope, abs(b[j] - b[j - 1]));
+                }
+                if (slope > 2 * scale) {
+                    continue;
+                }
+                const int outer = tf_source_luma(src, x + dx, y + dy, hbd != NULL) -
+                    tf_source_luma(src, x - 2 * dx, y - 2 * dy, hbd != NULL);
+                step += 4 * gap + b[1] - a[1] - b[3] + a[3];
+                change += gap - orig + CLIP3(-6 * scale, 6 * scale, b[1] - a[1] - outer);
+                ++count;
+            }
+            if (count < 5 || step * change <= 0) {
+                continue;
+            }
+            const int limit = 4 * AOMMIN(3 * scale * count, abs(change));
+            const int delta = CLIP3(-limit, limit, step);
+            for (int j = 0; j < 4; j++) {
+                const int add = (abs(delta) * (7 - 2 * j) + 32 * count) / (64 * count);
+                if (!add) {
+                    break;
+                }
+                const int adjust = delta < 0 ? -add : add;
+                for (int i = 0; i < 8; i++) {
+                    if (!(mask & (1u << i))) {
+                        continue;
+                    }
+                    const int p = base + i * along;
+                    const int a = p - (j + 1) * across, b = p + j * across;
+                    if (hbd) {
+                        hbd[a] = CLIP3(0, 1023, hbd[a] + adjust);
+                        hbd[b] = CLIP3(0, 1023, hbd[b] - adjust);
+                    } else {
+                        pic->y_buffer[a] = CLIP3(0, 255, pic->y_buffer[a] + adjust);
+                        pic->y_buffer[b] = CLIP3(0, 255, pic->y_buffer[b] - adjust);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void tf_finish_edges(PictureParentControlSet* pcs, EbPictureBufferDesc* pic, int ss, bool highbd, int planes) {
+    const int cols   = (pic->width + TF_BW - 1) / TF_BW;
+    const int rows   = (pic->height + TF_BH - 1) / TF_BH;
+    const int center = pcs->past_altref_nframes;
+    const int refs   = center + pcs->future_altref_nframes + 1;
+    for (int plane = PLANE_Y; plane < planes; ++plane) {
+        const int sub    = plane == PLANE_Y ? 0 : ss;
+        const int width  = TF_BW >> sub;
+        const int stride = pic->stride[plane];
+        const int origin = (pic->border >> sub) * (stride + 1);
+        for (int y = 0; y < rows; ++y) {
+            for (int x = 0; x < cols; ++x) {
+                const int           pos  = (y * stride + x) * width;
+                uint8_t*            dst  = highbd ? NULL : pic->buffer[plane] + pos;
+                uint16_t*           hbd  = highbd ? pcs->altref_buffer_highbd[plane] + origin + pos : NULL;
+                const TfChromaGrid* tile = pcs->tf_chroma_grids + ((y * cols + x) * planes + plane) * refs;
+                if (x) {
+                    tf_blend_edge(
+                        tile - planes * refs, tile, refs, center, dst, hbd, stride, sub, true, plane == PLANE_Y);
+                }
+                if (y) {
+                    tf_blend_edge(tile - planes * cols * refs,
+                                  tile,
+                                  refs,
+                                  center,
+                                  dst,
+                                  hbd,
+                                  stride,
+                                  sub,
+                                  false,
+                                  plane == PLANE_Y);
+                }
+            }
+        }
+    }
+}
+
 void svt_aom_get_final_filtered_pixels_c(MeContext* me_ctx, EbByte* src_center_ptr_start,
                                          uint16_t** altref_buffer_highbd_start, uint32_t** accum, uint16_t** count,
                                          const uint32_t* stride, int blk_y_src_offset, int blk_ch_src_offset,
@@ -2614,6 +3323,88 @@ static void set_hme_search_params_mctf(MeContext* ctx, uint8_t hme_search_level)
     }
 }
 
+enum { TF_TEXTURE_NOISE_LIMIT = 45426 };
+
+static void tf_keep_texture(const uint8_t* src, const uint16_t* src16, int stride, const uint32_t* accum,
+                            const uint16_t* count, int noise_log1p_fp16, int16_t* coeff) {
+    const int sigma_q8     = tf_sigma_q8(noise_log1p_fp16);
+    const int noise_energy = (sigma_q8 * sigma_q8 * 196) >> (src16 ? 12 : 16);
+    const int cap          = AOMMIN(28, (TF_TEXTURE_NOISE_LIMIT - AOMMAX(0, noise_log1p_fp16)) / 768);
+    for (int by = 0; by < TF_BH; by += 16) {
+        for (int bx = 0; bx < TF_BW; bx += 16) {
+            const int weight = count[by * TF_BW + bx];
+            if (weight <= TF_PLANEWISE_FILTER_WEIGHT_SCALE) {
+                continue;
+            }
+            int64_t dot   = 0;
+            int     power = 0;
+            for (int y = by; y < by + 14; y += 2) {
+                for (int x = bx; x < bx + 14; x += 2) {
+                    const int i  = y * stride + x;
+                    const int k  = y * TF_BW + x;
+                    const int s  = src16 ? src16[i] : src[i];
+                    const int dx = (src16 ? src16[i + 2] : src[i + 2]) - s;
+                    const int dy = (src16 ? src16[i + 2 * stride] : src[i + 2 * stride]) - s;
+                    const int px = (int)accum[k + 2] - (int)accum[k];
+                    const int py = (int)accum[k + 2 * TF_BW] - (int)accum[k];
+                    power += dx * dx + dy * dy;
+                    dot += (int64_t)dx * px + (int64_t)dy * py;
+                }
+            }
+            const int64_t loss = (int64_t)(power - 2 * noise_energy) * weight - dot;
+            if (loss <= 0 || !power) {
+                continue;
+            }
+            coeff[(by / 16) * 4 + bx / 16] = (int16_t)AOMMIN(cap, 128 * loss / ((int64_t)power * weight));
+        }
+    }
+}
+
+static void tf_apply_texture(PictureParentControlSet* pcs, const EbPictureBufferDesc* src, EbPictureBufferDesc* pic,
+                             uint16_t* hbd, int planes) {
+    const int           width  = AOMMIN(pic->width, src->width);
+    const int           height = AOMMIN(pic->height, src->height);
+    const int           cols   = (pic->width + TF_BW - 1) / TF_BW;
+    const int           refs   = pcs->past_altref_nframes + pcs->future_altref_nframes + 1;
+    const TfChromaGrid* grid   = pcs->tf_chroma_grids + pcs->past_altref_nframes;
+    for (int y = 0; y < height; y++) {
+        const int ry = (y + 8) / 16;
+        const int wy = (2 * y + 17) & 31;
+        for (int x = 0; x < width;) {
+            const int rx = (x + 8) / 16;
+            int       value[2];
+            for (int i = 0; i < 2; i++) {
+                int bx = CLIP3(0, (width - 1) / 16, rx - 1 + i);
+                int t  = 0;
+                for (int j = 0; j < 2; j++) {
+                    int by  = CLIP3(0, (height - 1) / 16, ry - 1 + j);
+                    int pos = ((by / 4) * cols + bx / 4) * refs * planes;
+                    t += (j ? wy : 32 - wy) * grid[pos].bias[(by % 4) * 4 + bx % 4];
+                }
+                value[i] = t;
+            }
+            const int end = AOMMIN(width, rx * 16 + 8);
+            if (!(value[0] | value[1])) {
+                x = end;
+                continue;
+            }
+            for (; x < end; x++) {
+                const int wx    = (2 * x + 17) & 31;
+                const int alpha = (32 - wx) * value[0] + wx * value[1];
+                const int i     = y * pic->y_stride + x;
+                const int v     = hbd ? hbd[i] : pic->y_buffer[i];
+                const int orig  = tf_source_luma(src, x, y, hbd != NULL);
+                const int z     = v + ROUND_POWER_OF_TWO_SIGNED((orig - v) * alpha, 15);
+                if (hbd) {
+                    hbd[i] = z;
+                } else {
+                    pic->y_buffer[i] = z;
+                }
+            }
+        }
+    }
+}
+
 // Produce the filtered alt-ref picture
 // - core function
 static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs_list,
@@ -2753,11 +3544,10 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
     } else {
         q_decay_fp8 = MAX(q << 2, 1);
     }
-    const int32_t const_0dot7_fp16 = 45875; //0.7
     /*Calculation of log and dceay_factor possible to move to estimate_noise() and calculate one time for GOP*/
     //decay_control * (0.7 + log1p(noise_levels[PLANE_Y]))
-    int32_t n_decay_fp10 = (decay_control[PLANE_Y] * (const_0dot7_fp16 + noise_levels_log1p_fp16[PLANE_Y])) /
-        ((int32_t)1 << 6);
+    const int32_t n_decay_fp10      = svt_aom_tf_n_decay_fp10(decay_control[PLANE_Y], noise_levels_log1p_fp16[PLANE_Y]);
+    const int32_t static_decay_fp10 = 2 * svt_aom_tf_n_decay_fp10(decay_control[PLANE_Y], 0);
     //2 * n_decay * n_decay * q_decay * (s_decay always is 1);
     /*
          * TF STRENGTH CALCULATION
@@ -2799,26 +3589,26 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
             ctx->tf_decay_factor_fp16[PLANE_V] = 0;
         } else if (frame_update_type == SVT_AV1_KF_UPDATE) {
             svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                           &n_decay_fp10,
+                                           n_decay_fp10,
                                            q_decay_fp8,
                                            decay_control[PLANE_U],
                                            decay_control[PLANE_V],
-                                           const_0dot7_fp16,
                                            noise_levels_log1p_fp16,
                                            kf_tf_shift_factor,
                                            ctx->tf_chroma);
         } else {
             svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                           &n_decay_fp10,
+                                           n_decay_fp10,
                                            q_decay_fp8,
                                            decay_control[PLANE_U],
                                            decay_control[PLANE_V],
-                                           const_0dot7_fp16,
                                            noise_levels_log1p_fp16,
                                            tf_shift_factor,
                                            ctx->tf_chroma);
         }
     }
+    const int planes = ctx->tf_chroma ? MAX_PLANES : 1;
+    const int refs = centre_pcs->past_altref_nframes + centre_pcs->future_altref_nframes + 1;
     for (uint32_t blk_row = y_b64_start_idx; blk_row < y_b64_end_idx; blk_row++) {
         for (uint32_t blk_col = x_b64_start_idx; blk_col < x_b64_end_idx; blk_col++) {
             int blk_y_src_offset  = (blk_col * TF_BW) + (blk_row * TF_BH) * stride[PLANE_Y];
@@ -2827,6 +3617,20 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
             // reset accumulator and count
             memset(accumulator, 0, BLK_PELS * MAX_PLANES * sizeof(accumulator[0]));
             memset(counter, 0, BLK_PELS * MAX_PLANES * sizeof(counter[0]));
+
+            TfChromaGrid* grids = ADD_OFFSET_OR_NULL(centre_pcs->tf_chroma_grids,
+                                                     (blk_row * blk_cols + blk_col) * planes * refs);
+            if (grids) {
+                for (int plane = PLANE_Y; plane < planes; ++plane) {
+                    for (int i = 0; i < 16; ++i) {
+                        grids[plane * refs + index_center].weight[i] = TF_PLANEWISE_FILTER_WEIGHT_SCALE;
+                    }
+                }
+            }
+
+            // Central filtering assigns the whole padded 64x64 luma tile and
+            // active chroma rectangle before reference filtering reads them.
+            // Disabled chroma and the unused chroma tail are never consumed.
 
             EbByte    src_center_ptr[MAX_PLANES]           = {NULL};
             uint16_t* altref_buffer_highbd_ptr[MAX_PLANES] = {NULL};
@@ -2968,6 +3772,15 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                 (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth);
 
                         if (scs->static_config.enable_tf == 2) {
+                            const EbPictureBufferDesc* ref             = list_input_picture_ptr[frame_index];
+                            int32_t                    luma_decay_fp10 = n_decay_fp10;
+                            if (n_decay_fp10 > static_decay_fp10 &&
+                                tf_is_mostly_static(src_center_ptr_start[PLANE_Y] + blk_y_src_offset,
+                                                    stride[PLANE_Y],
+                                                    ref->y_buffer + blk_row * TF_BH * ref->y_stride + blk_col * TF_BW,
+                                                    ref->y_stride)) {
+                                luma_decay_fp10 = static_decay_fp10;
+                            }
                             uint8_t adaptive_tf_shift_factor = calculate_tf_shift_factor(ctx);
                             assert(adaptive_tf_shift_factor <= 14);
                             const uint8_t kf_tf_shift_factor = CLIP3(0, 14, adaptive_tf_shift_factor + 1);
@@ -2979,21 +3792,19 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                 ctx->tf_decay_factor_fp16[PLANE_V] = 0;
                             } else if (frame_update_type == SVT_AV1_KF_UPDATE) {
                                 svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                                               &n_decay_fp10,
+                                                               luma_decay_fp10,
                                                                q_decay_fp8,
                                                                decay_control[PLANE_U],
                                                                decay_control[PLANE_V],
-                                                               const_0dot7_fp16,
                                                                noise_levels_log1p_fp16,
                                                                kf_tf_shift_factor,
                                                                ctx->tf_chroma);
                             } else {
                                 svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                                               &n_decay_fp10,
+                                                               luma_decay_fp10,
                                                                q_decay_fp8,
                                                                decay_control[PLANE_U],
                                                                decay_control[PLANE_V],
-                                                               const_0dot7_fp16,
                                                                noise_levels_log1p_fp16,
                                                                adaptive_tf_shift_factor,
                                                                ctx->tf_chroma);
@@ -3023,6 +3834,8 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                              stride,
                                                              is_highbd);
                         } else {
+                            const bool   allow_64x64 = ctx->tf_64x64_block_error < (1 << 18);
+                            TfParentCost parent      = {ctx->tf_64x64_mv_x, ctx->tf_64x64_mv_y, 0};
                             // 32x32 Sub-Pel search
                             for (int block_row = 0; block_row < 2; block_row++) {
                                 for (int block_col = 0; block_col < 2; block_col++) {
@@ -3042,15 +3855,15 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                         (uint32_t)blk_col * TF_BW,
                                         (uint32_t)blk_row * TF_BH,
                                         ss_x,
-                                        (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth);
+                                        (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth,
+                                        allow_64x64 ? &parent : NULL);
                                 }
                             }
 
                             uint64_t sum_32x32_block_error = ctx->tf_32x32_block_error[0] +
                                 ctx->tf_32x32_block_error[1] + ctx->tf_32x32_block_error[2] +
                                 ctx->tf_32x32_block_error[3];
-                            if ((ctx->tf_64x64_block_error * 14 < sum_32x32_block_error * 16) &&
-                                ctx->tf_64x64_block_error < (1 << 18)) {
+                            if (allow_64x64 && parent.error * 7 < sum_32x32_block_error * 8) {
                                 tf_64x64_inter_prediction(centre_pcs,
                                                           ctx,
                                                           pcs_list[frame_index],
@@ -3082,6 +3895,7 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                    0,
                                                    sizeof(ctx->tf_16x16_block_split_flag[ctx->idx_32x32][0]) * 4);
                                         } else {
+                                            TfSplitCosts costs[4];
                                             tf_16x16_sub_pel_search(
                                                 centre_pcs,
                                                 ctx,
@@ -3096,7 +3910,8 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                 (uint32_t)blk_col * TF_BW,
                                                 (uint32_t)blk_row * TF_BH,
                                                 ss_x,
-                                                (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth);
+                                                (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth,
+                                                costs);
 
                                             if (ctx->tf_ctrls.enable_8x8_pred) {
                                                 tf_8x8_sub_pel_search(
@@ -3113,11 +3928,12 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                     (uint32_t)blk_col * TF_BW,
                                                     (uint32_t)blk_row * TF_BH,
                                                     ss_x,
-                                                    (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth);
+                                                    (ctx->tf_ctrls.use_8bit_subpel) ? EB_EIGHT_BIT : encoder_bit_depth,
+                                                    costs);
                                             }
 
                                             // Derive tf_32x32_block_split_flag
-                                            derive_tf_32x32_block_split_flag(ctx);
+                                            derive_tf_32x32_block_split_flag(ctx, costs);
                                         }
                                         // Perform MC using the information acquired using the ME step
                                         tf_32x32_inter_prediction(centre_pcs,
@@ -3131,6 +3947,30 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                                   ss_x,
                                                                   encoder_bit_depth);
                                     }
+                                }
+                            }
+                        }
+
+                        if (ctx->tf_decay_factor_fp16[PLANE_Y]) {
+                            tf_match_luma(src_center_ptr[PLANE_Y],
+                                          altref_buffer_highbd_ptr[PLANE_Y],
+                                          stride[PLANE_Y],
+                                          pred[PLANE_Y],
+                                          pred_16bit[PLANE_Y],
+                                          ADD_OFFSET_OR_NULL(grids, frame_index),
+                                          frame_update_type == SVT_AV1_KF_UPDATE);
+                        }
+
+                        if (ctx->tf_chroma) {
+                            for (int plane = PLANE_U; plane <= PLANE_V; ++plane) {
+                                if (ctx->tf_decay_factor_fp16[plane]) {
+                                    svt_aom_tf_match_chroma(src_center_ptr[plane],
+                                                            altref_buffer_highbd_ptr[plane],
+                                                            stride[plane],
+                                                            pred[plane],
+                                                            pred_16bit[plane],
+                                                            ss_x,
+                                                            ADD_OFFSET_OR_NULL(grids, plane * refs + frame_index));
                                 }
                             }
                         }
@@ -3158,8 +3998,25 @@ static EbErrorType produce_temporally_filtered_pic(PictureParentControlSet** pcs
                                                                  encoder_bit_depth);
                             }
                         }
+                        if (grids) {
+                            for (int plane = PLANE_Y; plane < planes; ++plane) {
+                                TfChromaGrid* g = grids + plane * refs;
+                                tf_save_weights(g + frame_index, g + index_center, count[plane], stride_pred[plane]);
+                            }
+                        }
                     }
                 }
+            }
+
+            if (grids && frame_update_type == SVT_AV1_KF_UPDATE &&
+                noise_levels_log1p_fp16[PLANE_Y] < TF_TEXTURE_NOISE_LIMIT) {
+                tf_keep_texture(src_center_ptr[PLANE_Y],
+                                is_highbd ? altref_buffer_highbd_ptr[PLANE_Y] : NULL,
+                                stride[PLANE_Y],
+                                accum[PLANE_Y],
+                                count[PLANE_Y],
+                                noise_levels_log1p_fp16[PLANE_Y],
+                                grids[index_center].bias);
             }
 
             // Normalize filter output to produce temporally filtered frame
@@ -3278,10 +4135,9 @@ static EbErrorType produce_temporally_filtered_pic_ld(PictureParentControlSet** 
     FP_ASSERT(TF_Q_DECAY_THRESHOLD == 20);
     const uint32_t q_decay_fp8 = 256;
 
-    const int32_t const_0dot7_fp16 = 45875; //0.7
     /*Calculation of log and dceay_factor possible to move to estimate_noise() and calculate one time for GOP*/
     //decay_control * (0.7 + log1p(noise_levels[PLANE_Y]))
-    int32_t n_decay_fp10 = (decay_control * (const_0dot7_fp16 + noise_levels_log1p_fp16[PLANE_Y])) / ((int32_t)1 << 6);
+    const int32_t n_decay_fp10 = svt_aom_tf_n_decay_fp10(decay_control, noise_levels_log1p_fp16[PLANE_Y]);
     //2 * n_decay * n_decay * q_decay * (s_decay always is 1);
     /*
      * TF STRENGTH CALCULATION (2)
@@ -3301,21 +4157,19 @@ static EbErrorType produce_temporally_filtered_pic_ld(PictureParentControlSet** 
             ctx->tf_decay_factor_fp16[PLANE_V] = 0;
         } else if (frame_update_type == SVT_AV1_KF_UPDATE) {
             svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                           &n_decay_fp10,
+                                           n_decay_fp10,
                                            q_decay_fp8,
                                            decay_control,
                                            decay_control,
-                                           const_0dot7_fp16,
                                            noise_levels_log1p_fp16,
                                            kf_tf_shift_factor,
                                            ctx->tf_chroma);
         } else {
             svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                           &n_decay_fp10,
+                                           n_decay_fp10,
                                            q_decay_fp8,
                                            decay_control,
                                            decay_control,
-                                           const_0dot7_fp16,
                                            noise_levels_log1p_fp16,
                                            adaptive_tf_shift_factor,
                                            ctx->tf_chroma);
@@ -3354,21 +4208,19 @@ static EbErrorType produce_temporally_filtered_pic_ld(PictureParentControlSet** 
             ctx->tf_decay_factor_fp16[PLANE_V] = 0;
         } else if (frame_update_type == SVT_AV1_KF_UPDATE) {
             svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                           &n_decay_fp10,
+                                           n_decay_fp10,
                                            q_decay_fp8,
                                            decay_control,
                                            decay_control,
-                                           const_0dot7_fp16,
                                            noise_levels_log1p_fp16,
                                            kf_tf_shift_factor,
                                            ctx->tf_chroma);
         } else {
             svt_av1_calculate_decay_factor(ctx->tf_decay_factor_fp16,
-                                           &n_decay_fp10,
+                                           n_decay_fp10,
                                            q_decay_fp8,
                                            decay_control,
                                            decay_control,
-                                           const_0dot7_fp16,
                                            noise_levels_log1p_fp16,
                                            tf_shift_factor,
                                            ctx->tf_chroma);
@@ -4023,6 +4875,21 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
     svt_block_on_mutex(centre_pcs->temp_filt_mutex);
     if (centre_pcs->temp_filt_prep_done == 0) {
         centre_pcs->temp_filt_prep_done = 1;
+        centre_pcs->tf_chroma_grids     = NULL;
+        if (centre_pcs->scs->static_config.pred_structure != LOW_DELAY) {
+            const EbPictureBufferDesc* pic      = centre_pcs->enhanced_unscaled_pic;
+            const int                  cols     = (pic->width + TF_BW - 1) / TF_BW;
+            const int                  rows     = (pic->height + TF_BH - 1) / TF_BH;
+            const int                  refs     = index_center + centre_pcs->future_altref_nframes + 1;
+            const bool                 disabled = centre_pcs->scs->static_config.enable_tf == 1 &&
+                svt_aom_get_frame_update_type(centre_pcs) == SVT_AV1_KF_UPDATE &&
+                !centre_pcs->scs->static_config.kf_tf_strength;
+            if (cols * rows > 1 && refs > 1 && !disabled) {
+                EB_CALLOC_ARRAY_NO_CHECK(
+                    centre_pcs->tf_chroma_grids,
+                    (size_t)cols * rows * (me_context_ptr->me_ctx->tf_chroma ? MAX_PLANES : 1) * refs);
+            }
+        }
         // Pad chroma reference samples - once only per picture
         for (int i = 0; i < (centre_pcs->past_altref_nframes + centre_pcs->future_altref_nframes + 1); i++) {
             EbPictureBufferDesc* pic_ptr_ref = pcs_list[i]->enhanced_pic;
@@ -4091,6 +4958,29 @@ EbErrorType svt_av1_init_temporal_filtering(PictureParentControlSet** pcs_list, 
     centre_pcs->tf_tot_vert_blks += me_context_ptr->me_ctx->tf_tot_vert_blks;
 
     if (centre_pcs->temp_filt_seg_acc == centre_pcs->tf_segments_total_count) {
+        if (centre_pcs->tf_chroma_grids) {
+            tf_finish_edges(centre_pcs,
+                            list_input_picture_ptr[index_center],
+                            ss_x,
+                            is_highbd,
+                            me_context_ptr->me_ctx->tf_chroma ? MAX_PLANES : 1);
+            if (svt_aom_get_frame_update_type(centre_pcs) == SVT_AV1_KF_UPDATE && centre_pcs->saved_src_pic) {
+                EbPictureBufferDesc* pic = list_input_picture_ptr[index_center];
+                uint16_t*            hbd = is_highbd
+                               ? centre_pcs->altref_buffer_highbd[PLANE_Y] + pic->border * (pic->y_stride + 1)
+                               : NULL;
+                tf_match_key_edges(centre_pcs->saved_src_pic, pic, hbd, true);
+                tf_match_key_edges(centre_pcs->saved_src_pic, pic, hbd, false);
+                if (noise_levels_log1p_fp16[PLANE_Y] < TF_TEXTURE_NOISE_LIMIT) {
+                    tf_apply_texture(centre_pcs,
+                                     centre_pcs->saved_src_pic,
+                                     pic,
+                                     hbd,
+                                     me_context_ptr->me_ctx->tf_chroma ? MAX_PLANES : 1);
+                }
+            }
+            EB_FREE_ARRAY(centre_pcs->tf_chroma_grids);
+        }
 #if DEBUG_TF
         if (!is_highbd) {
             save_YUV_to_file("filtered_picture.yuv",
